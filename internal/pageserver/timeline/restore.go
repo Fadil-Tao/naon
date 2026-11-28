@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
+	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/pageserver/remote"
 )
 

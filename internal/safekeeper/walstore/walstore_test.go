@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walrecord"
+	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 func makeWal(t *testing.T, n, size int) ([]byte, []lsn.Lsn) {

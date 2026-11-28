@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 const (

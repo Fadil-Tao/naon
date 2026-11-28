@@ -9,9 +9,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/iox"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/remote"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
 )

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
+	"github.com/Fadil-Tao/naon/internal/iox"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )

@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/Fadil-Tao/naon/internal/pageserver/blockio"
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
+	"github.com/Fadil-Tao/naon/internal/iox"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 type entry struct {

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
+	"github.com/Fadil-Tao/naon/internal/iox"
 )
 
 // fill returns a block where every byte is b, so blocks are easy to tell apart.

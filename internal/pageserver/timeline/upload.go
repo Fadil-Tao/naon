@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/remote"
 )
 

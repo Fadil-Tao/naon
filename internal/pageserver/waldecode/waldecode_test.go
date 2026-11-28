@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
+	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
 	"github.com/Fadil-Tao/naon/internal/pageserver/value"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walrecord"
 	"github.com/Fadil-Tao/naon/internal/pageserver/walredo"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 func TestPageKey(t *testing.T) {

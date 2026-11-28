@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
 )
 
 func eventually(t *testing.T, what string, cond func() bool) {

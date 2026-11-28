@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
+	"github.com/Fadil-Tao/naon/internal/ids"
 )
 
 const IndexPartName = "index_part.json"

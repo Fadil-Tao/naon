@@ -7,9 +7,9 @@ import (
 	"hash/crc32"
 	"os"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/iox"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 const MetadataFileName = "metadata"

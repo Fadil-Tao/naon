@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 // follows neon's file naming

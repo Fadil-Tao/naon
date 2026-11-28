@@ -3,8 +3,8 @@ package walstore
 import (
 	"io"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walrecord"
+	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 func WalRecordEnd(r io.Reader, start lsn.Lsn) (lsn.Lsn, error) {

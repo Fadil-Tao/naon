@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 func waitAsync(w *LsnWaiter, ctx context.Context, target lsn.Lsn) <-chan error {

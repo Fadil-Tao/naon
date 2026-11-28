@@ -8,9 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
 	"github.com/Fadil-Tao/naon/internal/pageserver/layer"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
 )
 
 var (

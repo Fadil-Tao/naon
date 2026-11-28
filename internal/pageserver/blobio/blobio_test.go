@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/Fadil-Tao/naon/internal/pageserver/blockio"
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
+	"github.com/Fadil-Tao/naon/internal/iox"
 )
 
 // writeBlobs writes blobs to a new file (starting after block 0, like a layer

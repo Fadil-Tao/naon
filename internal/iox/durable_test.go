@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
+	"github.com/Fadil-Tao/naon/internal/iox"
 )
 
 func exists(path string) bool {

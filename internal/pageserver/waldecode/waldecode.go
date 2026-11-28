@@ -3,11 +3,11 @@ package waldecode
 import (
 	"fmt"
 
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
 	"github.com/Fadil-Tao/naon/internal/pageserver/layer/inmemory"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/value"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walrecord"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 type Batch struct {

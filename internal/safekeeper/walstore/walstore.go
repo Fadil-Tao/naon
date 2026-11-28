@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/Fadil-Tao/naon/internal/pageserver/iox"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/iox"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 var (

@@ -7,9 +7,9 @@ import (
 	"hash/crc32"
 
 	"github.com/Fadil-Tao/naon/internal/pageserver/blockio"
-	"github.com/Fadil-Tao/naon/internal/pageserver/ids"
+	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
-	"github.com/Fadil-Tao/naon/internal/pageserver/lsn"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 // neon has magic number too, 0x5A60/0x5A61.
