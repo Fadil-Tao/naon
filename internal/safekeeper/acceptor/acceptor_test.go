@@ -1,7 +1,9 @@
 package acceptor
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"reflect"
 	"testing"
 
@@ -372,5 +374,18 @@ func TestHistoryBeyondFlushHidden(t *testing.T) {
 	t.Cleanup(func() { a.Close() })
 	if !reflect.DeepEqual(a.TermHistory(), h1) || a.LastLogTerm() != 1 {
 		t.Fatalf("history=%v last=%d", a.TermHistory(), a.LastLogTerm())
+	}
+}
+
+func TestRead(t *testing.T) {
+	a, _ := newAcceptor(t)
+	elect(t, a, 1, start, h(protocol.TermLsn{Term: 1, Lsn: start}))
+	appendRecs(t, a, 1, 2, start)
+	buf := make([]byte, at(2)-start)
+	if n, err := a.Read(start, buf); err != nil || n != len(buf) || !bytes.Equal(buf, recs(t, 2)) {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if _, err := a.Read(at(2), buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("read at flush: got %v, want io.EOF", err)
 	}
 }

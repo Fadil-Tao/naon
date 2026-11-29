@@ -79,6 +79,8 @@ func (a *Acceptor) TermHistory() protocol.TermHistory {
 
 func (a *Acceptor) LastLogTerm() uint64 { return a.TermHistory().LastTerm() }
 
+func (a *Acceptor) Read(at lsn.Lsn, p []byte) (int, error) { return a.wal.Read(at, p) }
+
 func (a *Acceptor) Greeting(m protocol.Greeting) (protocol.GreetingResponse, error) {
 	if m.Tenant != a.state.Tenant || m.Timeline != a.state.Timeline {
 		return protocol.GreetingResponse{}, fmt.Errorf("%w: got %s/%s", ErrWrongTimeline, m.Tenant, m.Timeline)
