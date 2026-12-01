@@ -1,0 +1,242 @@
+package server
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/safekeeper/acceptor"
+	"github.com/Fadil-Tao/naon/internal/safekeeper/controlfile"
+	"github.com/Fadil-Tao/naon/internal/safekeeper/protocol"
+	"github.com/Fadil-Tao/naon/internal/safekeeper/walstore"
+)
+
+const maxRead = 1 << 20
+
+var (
+	ErrClosed          = errors.New("server: closed")
+	ErrNoTimeline      = errors.New("server: timeline not found")
+	ErrNotGreeted      = errors.New("server: greeting required first")
+	ErrUnexpectedFrame = errors.New("server: unexpected frame")
+)
+
+type key struct {
+	tenant   ids.TenantID
+	timeline ids.TimelineID
+}
+
+type timeline struct {
+	mu  sync.Mutex
+	acc *acceptor.Acceptor
+}
+
+type Server struct {
+	dir string
+
+	mu        sync.Mutex
+	closed    bool
+	timelines map[key]*timeline
+	listeners map[net.Listener]struct{}
+	conns     map[net.Conn]struct{}
+	wg        sync.WaitGroup
+	stop      chan struct{}
+}
+
+func New(dir string, checkpointEvery time.Duration) *Server {
+	s := &Server{
+		dir:       dir,
+		timelines: map[key]*timeline{},
+		listeners: map[net.Listener]struct{}{},
+		conns:     map[net.Conn]struct{}{},
+		stop:      make(chan struct{}),
+	}
+	s.wg.Go(func() { s.checkpointLoop(checkpointEvery) })
+	return s
+}
+
+func (s *Server) CreateTimeline(tenant ids.TenantID, tl ids.TimelineID, start lsn.Lsn, segSize uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	k := key{tenant, tl}
+	acc, err := acceptor.Create(s.path(k), tenant, tl, start, segSize, walstore.WalRecordEnd)
+	if err != nil {
+		return err
+	}
+	s.timelines[k] = &timeline{acc: acc}
+	return nil
+}
+
+func (s *Server) Serve(ln net.Listener) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		ln.Close()
+		return ErrClosed
+	}
+	s.listeners[ln] = struct{}{}
+	s.mu.Unlock()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return ErrClosed
+			}
+			return err
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			conn.Close()
+			return ErrClosed
+		}
+		s.conns[conn] = struct{}{}
+		s.wg.Go(func() { s.handle(conn) })
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	close(s.stop)
+	for ln := range s.listeners {
+		ln.Close()
+	}
+	for c := range s.conns {
+		c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+
+	var errs []error
+	for _, t := range s.timelines {
+		t.mu.Lock()
+		errs = append(errs, t.acc.Close())
+		t.mu.Unlock()
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) handle(conn net.Conn) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		conn.Close()
+	}()
+	r := bufio.NewReader(conn)
+	var tl *timeline
+	for {
+		req, err := protocol.ReadFrame(r)
+		if err != nil {
+			return
+		}
+		var resp protocol.Message
+		if g, ok := req.(protocol.Greeting); ok {
+			tl, err = s.lookup(key{g.Tenant, g.Timeline})
+			if err == nil {
+				resp, err = tl.do(req)
+			}
+		} else if tl == nil {
+			err = ErrNotGreeted
+		} else {
+			resp, err = tl.do(req)
+		}
+		if err != nil {
+			resp = protocol.Error{Msg: err.Error()}
+		}
+		if err := protocol.WriteFrame(conn, resp); err != nil {
+			return
+		}
+		if errors.Is(err, ErrUnexpectedFrame) {
+			return
+		}
+	}
+}
+
+func (s *Server) lookup(k key) (*timeline, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t, ok := s.timelines[k]; ok {
+		return t, nil
+	}
+	acc, err := acceptor.Open(s.path(k), walstore.WalRecordEnd)
+	if errors.Is(err, controlfile.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s/%s", ErrNoTimeline, k.tenant, k.timeline)
+	}
+	if err != nil {
+		return nil, err
+	}
+	t := &timeline{acc: acc}
+	s.timelines[k] = t
+	return t, nil
+}
+
+func (t *timeline) do(req protocol.Message) (protocol.Message, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch m := req.(type) {
+	case protocol.Greeting:
+		return t.acc.Greeting(m)
+	case protocol.VoteRequest:
+		return t.acc.Vote(m)
+	case protocol.ProposerElected:
+		return protocol.ElectedResponse{}, t.acc.Elected(m)
+	case protocol.AppendRequest:
+		return t.acc.Append(m)
+	case protocol.ReadRequest:
+		buf := make([]byte, min(m.Max, maxRead))
+		n, err := t.acc.Read(m.At, buf)
+		if errors.Is(err, io.EOF) {
+			return protocol.ReadResponse{Data: buf[:n], EOF: true}, nil
+		}
+		return protocol.ReadResponse{Data: buf[:n]}, err
+	default:
+		return nil, fmt.Errorf("%w: %T", ErrUnexpectedFrame, req)
+	}
+}
+
+func (s *Server) checkpointLoop(every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-tick.C:
+		}
+		s.mu.Lock()
+		ts := make([]*timeline, 0, len(s.timelines))
+		for _, t := range s.timelines {
+			ts = append(ts, t)
+		}
+		s.mu.Unlock()
+		for _, t := range ts {
+			t.mu.Lock()
+			t.acc.Checkpoint()
+			t.mu.Unlock()
+		}
+	}
+}
+
+func (s *Server) path(k key) string {
+	return filepath.Join(s.dir, k.tenant.String(), k.timeline.String())
+}

@@ -44,3 +44,21 @@ type AppendResponse struct {
 	FlushLsn  lsn.Lsn
 	CommitLsn lsn.Lsn
 }
+
+type ElectedResponse struct{}
+
+type ReadRequest struct {
+	At  lsn.Lsn
+	Max uint32
+}
+
+type ReadResponse struct {
+	Data []byte
+	EOF  bool
+}
+
+type Error struct {
+	Msg string
+}
+
+func (e Error) Error() string { return "safekeeper: " + e.Msg }
