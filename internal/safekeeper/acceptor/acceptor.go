@@ -24,10 +24,12 @@ var (
 )
 
 type Acceptor struct {
-	dir    string
-	state  controlfile.State
-	wal    *walstore.Store
-	commit lsn.Lsn
+	dir     string
+	state   controlfile.State
+	wal     *walstore.Store
+	commit  lsn.Lsn
+	remote  lsn.Lsn
+	changed chan struct{}
 }
 
 func Create(dir string, tenant ids.TenantID, timeline ids.TimelineID, start lsn.Lsn, segSize uint64, findEnd walstore.FindEnd) (*Acceptor, error) {
@@ -66,12 +68,25 @@ func Open(dir string, findEnd walstore.FindEnd) (*Acceptor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Acceptor{dir: dir, state: st, wal: wal, commit: st.CommitLsn}, nil
+	return &Acceptor{
+		dir:     dir,
+		state:   st,
+		wal:     wal,
+		commit:  st.CommitLsn,
+		remote:  st.RemoteConsistentLsn,
+		changed: make(chan struct{}),
+	}, nil
 }
 
 func (a *Acceptor) Term() uint64       { return a.state.Term }
 func (a *Acceptor) FlushLsn() lsn.Lsn  { return a.wal.FlushLsn() }
 func (a *Acceptor) CommitLsn() lsn.Lsn { return a.commit }
+
+func (a *Acceptor) RemoteConsistentLsn() lsn.Lsn { return a.remote }
+
+func (a *Acceptor) CommitChanged() <-chan struct{} { return a.changed }
+
+func (a *Acceptor) SetRemoteConsistentLsn(l lsn.Lsn) { a.remote = max(a.remote, l) }
 
 func (a *Acceptor) TermHistory() protocol.TermHistory {
 	return slices.Clone(protocol.TermHistory(a.state.TermHistory).UpTo(a.wal.FlushLsn()))
@@ -162,16 +177,20 @@ func (a *Acceptor) Append(m protocol.AppendRequest) (protocol.AppendResponse, er
 			return protocol.AppendResponse{}, err
 		}
 	}
-	a.commit = min(max(m.CommitLsn, a.commit), a.wal.FlushLsn())
+	if c := min(m.CommitLsn, a.wal.FlushLsn()); c > a.commit {
+		a.commit = c
+		close(a.changed)
+		a.changed = make(chan struct{})
+	}
 	return a.appendResponse(), nil
 }
 
 func (a *Acceptor) Checkpoint() error {
-	if a.commit == a.state.CommitLsn {
+	if a.commit == a.state.CommitLsn && a.remote == a.state.RemoteConsistentLsn {
 		return nil
 	}
 	st := a.state
-	st.CommitLsn = a.commit
+	st.CommitLsn, st.RemoteConsistentLsn = a.commit, a.remote
 	return a.save(st)
 }
 

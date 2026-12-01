@@ -57,6 +57,22 @@ type ReadResponse struct {
 	EOF  bool
 }
 
+type StartStream struct {
+	From lsn.Lsn
+}
+
+type WalData struct {
+	BeginLsn  lsn.Lsn
+	CommitLsn lsn.Lsn
+	Data      []byte
+}
+
+type Feedback struct {
+	LastReceivedLsn     lsn.Lsn
+	DiskConsistentLsn   lsn.Lsn
+	RemoteConsistentLsn lsn.Lsn
+}
+
 type Error struct {
 	Msg string
 }

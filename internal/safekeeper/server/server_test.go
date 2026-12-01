@@ -25,12 +25,13 @@ const (
 )
 
 type fixture struct {
-	s        *Server
-	dir      string
-	addr     string
-	tenant   ids.TenantID
-	timeline ids.TimelineID
-	served   chan error
+	s         *Server
+	dir       string
+	addr      string
+	tenant    ids.TenantID
+	timeline  ids.TimelineID
+	served    chan error
+	keepAlive time.Duration
 }
 
 func newFixture(t *testing.T, dir string, every time.Duration) *fixture {
@@ -50,6 +51,9 @@ func (f *fixture) serve(t *testing.T, every time.Duration) {
 		t.Fatal(err)
 	}
 	s := New(f.dir, every)
+	if f.keepAlive > 0 {
+		s.KeepAlive = f.keepAlive
+	}
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(ln) }()
 	t.Cleanup(func() { s.Close() })

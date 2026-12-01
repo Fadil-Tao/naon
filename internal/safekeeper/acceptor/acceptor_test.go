@@ -389,3 +389,67 @@ func TestRead(t *testing.T) {
 		t.Fatalf("read at flush: got %v, want io.EOF", err)
 	}
 }
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestCommitChanged(t *testing.T) {
+	a, _ := newAcceptor(t)
+	elect(t, a, 1, start, h(protocol.TermLsn{Term: 1, Lsn: start}))
+	ch := a.CommitChanged()
+	appendRecs(t, a, 1, 2, start)
+	if closed(ch) {
+		t.Fatal("closed without commit advance")
+	}
+	appendRecs(t, a, 1, 0, at(1))
+	if !closed(ch) {
+		t.Fatal("not closed on commit advance")
+	}
+	ch = a.CommitChanged()
+	if closed(ch) {
+		t.Fatal("new channel already closed")
+	}
+	appendRecs(t, a, 1, 0, at(1))
+	appendRecs(t, a, 1, 0, start)
+	if closed(ch) {
+		t.Fatal("closed without commit advance")
+	}
+	appendRecs(t, a, 1, 0, at(2))
+	if !closed(ch) || a.CommitLsn() != at(2) {
+		t.Fatalf("closed=%v commit=%s", closed(ch), a.CommitLsn())
+	}
+}
+
+func TestRemoteConsistentLsn(t *testing.T) {
+	a, dir := newAcceptor(t)
+	if a.RemoteConsistentLsn() != start {
+		t.Fatalf("initial %s, want %s", a.RemoteConsistentLsn(), start)
+	}
+	a.SetRemoteConsistentLsn(at(2))
+	a.SetRemoteConsistentLsn(at(1))
+	if a.RemoteConsistentLsn() != at(2) {
+		t.Fatalf("monotonic: got %s, want %s", a.RemoteConsistentLsn(), at(2))
+	}
+	st, err := controlfile.Load(dir)
+	if err != nil || st.RemoteConsistentLsn != start {
+		t.Fatalf("before checkpoint: remote=%s err=%v", st.RemoteConsistentLsn, err)
+	}
+	if err := a.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = controlfile.Load(dir)
+	if err != nil || st.RemoteConsistentLsn != at(2) || st.CommitLsn != start {
+		t.Fatalf("after checkpoint: remote=%s commit=%s err=%v", st.RemoteConsistentLsn, st.CommitLsn, err)
+	}
+	a.SetRemoteConsistentLsn(at(3))
+	a = reopen(t, a, dir)
+	if a.RemoteConsistentLsn() != at(3) {
+		t.Fatalf("after reopen: got %s, want %s", a.RemoteConsistentLsn(), at(3))
+	}
+}

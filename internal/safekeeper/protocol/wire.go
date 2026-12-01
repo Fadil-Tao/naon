@@ -32,6 +32,9 @@ const (
 	TagReadRequest
 	TagReadResponse
 	TagError
+	TagStartStream
+	TagWalData
+	TagFeedback
 )
 
 func WriteFrame(w io.Writer, m Message) error {
@@ -108,6 +111,19 @@ func Encode(m Message) ([]byte, error) {
 	case Error:
 		e.tag(TagError)
 		e.blob([]byte(m.Msg))
+	case StartStream:
+		e.tag(TagStartStream)
+		e.lsn(m.From)
+	case WalData:
+		e.tag(TagWalData)
+		e.lsn(m.BeginLsn)
+		e.lsn(m.CommitLsn)
+		e.blob(m.Data)
+	case Feedback:
+		e.tag(TagFeedback)
+		e.lsn(m.LastReceivedLsn)
+		e.lsn(m.DiskConsistentLsn)
+		e.lsn(m.RemoteConsistentLsn)
 	default:
 		return nil, fmt.Errorf("%w: cannot encode %T", ErrBadFrame, m)
 	}
@@ -178,6 +194,22 @@ func Decode(tag Tag, body []byte) (Message, error) {
 	case TagError:
 		var v Error
 		v.Msg = string(d.blob())
+		m = v
+	case TagStartStream:
+		var v StartStream
+		v.From = d.lsn()
+		m = v
+	case TagWalData:
+		var v WalData
+		v.BeginLsn = d.lsn()
+		v.CommitLsn = d.lsn()
+		v.Data = d.blob()
+		m = v
+	case TagFeedback:
+		var v Feedback
+		v.LastReceivedLsn = d.lsn()
+		v.DiskConsistentLsn = d.lsn()
+		v.RemoteConsistentLsn = d.lsn()
 		m = v
 	default:
 		return nil, fmt.Errorf("%w: unknown tag %d", ErrBadFrame, tag)

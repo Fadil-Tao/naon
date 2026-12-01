@@ -31,6 +31,9 @@ func messages() []struct {
 		{TagReadRequest, ReadRequest{At: 0x2000, Max: 4096}},
 		{TagReadResponse, ReadResponse{Data: []byte{0, 1, 2}, EOF: true}},
 		{TagError, Error{Msg: "boom"}},
+		{TagStartStream, StartStream{From: 0x2000}},
+		{TagWalData, WalData{BeginLsn: 0x2000, CommitLsn: 0x2007, Data: []byte("records")}},
+		{TagFeedback, Feedback{LastReceivedLsn: 0x2007, DiskConsistentLsn: 0x1800, RemoteConsistentLsn: 0x1000}},
 	}
 }
 
@@ -78,7 +81,8 @@ func TestRoundTripZero(t *testing.T) {
 
 func TestTagValues(t *testing.T) {
 	tags := []Tag{TagGreeting, TagGreetingResponse, TagVoteRequest, TagVoteResponse, TagProposerElected,
-		TagElectedResponse, TagAppendRequest, TagAppendResponse, TagReadRequest, TagReadResponse, TagError}
+		TagElectedResponse, TagAppendRequest, TagAppendResponse, TagReadRequest, TagReadResponse, TagError,
+		TagStartStream, TagWalData, TagFeedback}
 	for i, tag := range tags {
 		if tag != Tag(i+1) {
 			t.Errorf("tag %d is %d, want %d", i, tag, i+1)

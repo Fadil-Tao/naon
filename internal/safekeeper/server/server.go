@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,8 @@ type timeline struct {
 }
 
 type Server struct {
+	KeepAlive time.Duration
+
 	dir string
 
 	mu        sync.Mutex
@@ -52,6 +55,7 @@ type Server struct {
 
 func New(dir string, checkpointEvery time.Duration) *Server {
 	s := &Server{
+		KeepAlive: time.Second,
 		dir:       dir,
 		timelines: map[key]*timeline{},
 		listeners: map[net.Listener]struct{}{},
@@ -157,6 +161,9 @@ func (s *Server) handle(conn net.Conn) {
 			}
 		} else if tl == nil {
 			err = ErrNotGreeted
+		} else if st, ok := req.(protocol.StartStream); ok {
+			s.stream(conn, r, tl, st.From)
+			return
 		} else {
 			resp, err = tl.do(req)
 		}
@@ -169,6 +176,38 @@ func (s *Server) handle(conn net.Conn) {
 		if errors.Is(err, ErrUnexpectedFrame) {
 			return
 		}
+	}
+}
+
+func (s *Server) stream(conn net.Conn, r *bufio.Reader, tl *timeline, pos lsn.Lsn) {
+	done := make(chan struct{})
+	s.wg.Go(func() {
+		defer close(done)
+		tl.feedback(r)
+	})
+	buf := make([]byte, maxRead)
+	idle := time.NewTimer(s.KeepAlive)
+	defer idle.Stop()
+	for {
+		data, commit, wait, err := tl.next(pos, buf)
+		if err != nil {
+			protocol.WriteFrame(conn, protocol.Error{Msg: err.Error()})
+			return
+		}
+		if len(data) == 0 {
+			select {
+			case <-wait:
+				continue
+			case <-idle.C:
+			case <-done:
+				return
+			}
+		}
+		if err := protocol.WriteFrame(conn, protocol.WalData{BeginLsn: pos, CommitLsn: commit, Data: data}); err != nil {
+			return
+		}
+		pos += lsn.Lsn(len(data))
+		idle.Reset(s.KeepAlive)
 	}
 }
 
@@ -211,6 +250,36 @@ func (t *timeline) do(req protocol.Message) (protocol.Message, error) {
 		return protocol.ReadResponse{Data: buf[:n]}, err
 	default:
 		return nil, fmt.Errorf("%w: %T", ErrUnexpectedFrame, req)
+	}
+}
+
+func (t *timeline) next(pos lsn.Lsn, buf []byte) ([]byte, lsn.Lsn, <-chan struct{}, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	commit, wait := t.acc.CommitLsn(), t.acc.CommitChanged()
+	if pos >= commit {
+		return nil, commit, wait, nil
+	}
+	n, err := t.acc.Read(pos, buf[:min(uint64(commit-pos), uint64(len(buf)))])
+	if n == 0 {
+		return nil, commit, wait, cmp.Or(err, io.ErrNoProgress)
+	}
+	return buf[:n], commit, wait, nil
+}
+
+func (t *timeline) feedback(r *bufio.Reader) {
+	for {
+		m, err := protocol.ReadFrame(r)
+		if err != nil {
+			return
+		}
+		f, ok := m.(protocol.Feedback)
+		if !ok {
+			return
+		}
+		t.mu.Lock()
+		t.acc.SetRemoteConsistentLsn(f.RemoteConsistentLsn)
+		t.mu.Unlock()
 	}
 }
 
