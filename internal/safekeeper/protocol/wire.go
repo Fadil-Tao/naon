@@ -81,6 +81,7 @@ func Encode(m Message) ([]byte, error) {
 		e.bool(m.Granted)
 		e.lsn(m.FlushLsn)
 		e.lsn(m.TimelineStartLsn)
+		e.lsn(m.LocalStartLsn)
 		e.history(m.TermHistory)
 	case ProposerElected:
 		e.tag(TagProposerElected)
@@ -158,6 +159,7 @@ func Decode(tag Tag, body []byte) (Message, error) {
 		v.Granted = d.bool()
 		v.FlushLsn = d.lsn()
 		v.TimelineStartLsn = d.lsn()
+		v.LocalStartLsn = d.lsn()
 		v.TermHistory = d.history()
 		m = v
 	case TagProposerElected:

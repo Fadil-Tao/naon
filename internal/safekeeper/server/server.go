@@ -62,7 +62,7 @@ func New(dir string, checkpointEvery time.Duration) *Server {
 		conns:     map[net.Conn]struct{}{},
 		stop:      make(chan struct{}),
 	}
-	s.wg.Go(func() { s.checkpointLoop(checkpointEvery) })
+	s.wg.Go(func() { s.maintain(checkpointEvery) })
 	return s
 }
 
@@ -79,6 +79,34 @@ func (s *Server) CreateTimeline(tenant ids.TenantID, tl ids.TimelineID, start ls
 	}
 	s.timelines[k] = &timeline{acc: acc}
 	return nil
+}
+
+type Status struct {
+	Term                uint64
+	FlushLsn            lsn.Lsn
+	CommitLsn           lsn.Lsn
+	RemoteConsistentLsn lsn.Lsn
+	LocalStartLsn       lsn.Lsn
+	TimelineStartLsn    lsn.Lsn
+	TermHistory         protocol.TermHistory
+}
+
+func (s *Server) Status(tenant ids.TenantID, tl ids.TimelineID) (Status, error) {
+	t, err := s.lookup(key{tenant, tl})
+	if err != nil {
+		return Status{}, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Status{
+		Term:                t.acc.Term(),
+		FlushLsn:            t.acc.FlushLsn(),
+		CommitLsn:           t.acc.CommitLsn(),
+		RemoteConsistentLsn: t.acc.RemoteConsistentLsn(),
+		LocalStartLsn:       t.acc.LocalStartLsn(),
+		TimelineStartLsn:    t.acc.TimelineStartLsn(),
+		TermHistory:         t.acc.TermHistory(),
+	}, nil
 }
 
 func (s *Server) Serve(ln net.Listener) error {
@@ -214,6 +242,9 @@ func (s *Server) stream(conn net.Conn, r *bufio.Reader, tl *timeline, pos lsn.Ls
 func (s *Server) lookup(k key) (*timeline, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
 	if t, ok := s.timelines[k]; ok {
 		return t, nil
 	}
@@ -283,7 +314,7 @@ func (t *timeline) feedback(r *bufio.Reader) {
 	}
 }
 
-func (s *Server) checkpointLoop(every time.Duration) {
+func (s *Server) maintain(every time.Duration) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -300,6 +331,7 @@ func (s *Server) checkpointLoop(every time.Duration) {
 		s.mu.Unlock()
 		for _, t := range ts {
 			t.mu.Lock()
+			t.acc.Trim()
 			t.acc.Checkpoint()
 			t.mu.Unlock()
 		}

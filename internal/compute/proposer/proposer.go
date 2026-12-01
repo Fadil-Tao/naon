@@ -119,6 +119,9 @@ func (p *Proposer) Elect() error {
 			lcp = p.history[0]
 		}
 		m.start = lcp.Lsn
+		if m.start < donor.vote.LocalStartLsn {
+			continue
+		}
 		synced = append(synced, m)
 	}
 	if len(synced) < p.quorum {

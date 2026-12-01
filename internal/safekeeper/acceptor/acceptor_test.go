@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"testing"
 
@@ -137,7 +138,7 @@ func TestVoteReportsLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := protocol.VoteResponse{Term: 2, Granted: true, FlushLsn: at(2), TimelineStartLsn: start, TermHistory: h(protocol.TermLsn{Term: 1, Lsn: start})}
+	want := protocol.VoteResponse{Term: 2, Granted: true, FlushLsn: at(2), TimelineStartLsn: start, LocalStartLsn: start, TermHistory: h(protocol.TermLsn{Term: 1, Lsn: start})}
 	if !reflect.DeepEqual(resp, want) {
 		t.Fatalf("got %+v\nwant %+v", resp, want)
 	}
@@ -451,5 +452,106 @@ func TestRemoteConsistentLsn(t *testing.T) {
 	a = reopen(t, a, dir)
 	if a.RemoteConsistentLsn() != at(3) {
 		t.Fatalf("after reopen: got %s, want %s", a.RemoteConsistentLsn(), at(3))
+	}
+}
+
+func segments(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if _, err := lsn.ParseFileName(e.Name()); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func filled(t *testing.T, commit lsn.Lsn) (*Acceptor, string) {
+	t.Helper()
+	a, dir := newAcceptor(t)
+	elect(t, a, 1, start, h(protocol.TermLsn{Term: 1, Lsn: start}))
+	appendRecs(t, a, 1, 7000, commit)
+	return a, dir
+}
+
+func TestTrim(t *testing.T) {
+	a, dir := filled(t, at(7000))
+	if segments(t, dir) != 4 {
+		t.Fatalf("segments %d, want 4", segments(t, dir))
+	}
+	if err := a.Trim(); err != nil || a.LocalStartLsn() != start || segments(t, dir) != 4 {
+		t.Fatalf("remote at start: local=%s segments=%d err=%v", a.LocalStartLsn(), segments(t, dir), err)
+	}
+	a.SetRemoteConsistentLsn(at(5000))
+	if err := a.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	if a.LocalStartLsn() != 0x20000 || segments(t, dir) != 2 {
+		t.Fatalf("local=%s segments=%d, want 0/20000 and 2", a.LocalStartLsn(), segments(t, dir))
+	}
+	if _, err := a.Read(start, make([]byte, 8)); !errors.Is(err, walstore.ErrOutOfRange) {
+		t.Fatalf("read trimmed: %v", err)
+	}
+	if _, err := a.Read(0x20000, make([]byte, 8)); err != nil {
+		t.Fatalf("read kept: %v", err)
+	}
+	v, err := a.Vote(protocol.VoteRequest{Term: 2})
+	if err != nil || v.LocalStartLsn != 0x20000 {
+		t.Fatalf("vote local start %s, err %v", v.LocalStartLsn, err)
+	}
+}
+
+func TestTrimBoundedByCommit(t *testing.T) {
+	a, dir := filled(t, at(1000))
+	a.SetRemoteConsistentLsn(at(7000))
+	if err := a.Trim(); err != nil || a.LocalStartLsn() != start || segments(t, dir) != 4 {
+		t.Fatalf("commit %s: local=%s segments=%d err=%v", a.CommitLsn(), a.LocalStartLsn(), segments(t, dir), err)
+	}
+	appendRecs(t, a, 1, 0, at(5000))
+	if err := a.Trim(); err != nil || a.LocalStartLsn() != 0x20000 {
+		t.Fatalf("local=%s err=%v, want 0/20000", a.LocalStartLsn(), err)
+	}
+}
+
+func TestTrimPersists(t *testing.T) {
+	a, dir := filled(t, at(7000))
+	a.SetRemoteConsistentLsn(at(5000))
+	if err := a.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := controlfile.Load(dir)
+	if err != nil || st.LocalStartLsn != 0x20000 || st.CommitLsn != at(7000) || st.RemoteConsistentLsn != at(5000) {
+		t.Fatalf("saved local=%s commit=%s remote=%s err=%v", st.LocalStartLsn, st.CommitLsn, st.RemoteConsistentLsn, err)
+	}
+	a = reopen(t, a, dir)
+	if a.LocalStartLsn() != 0x20000 || a.CommitLsn() != at(7000) || a.FlushLsn() != at(7000) {
+		t.Fatalf("reopen local=%s commit=%s flush=%s", a.LocalStartLsn(), a.CommitLsn(), a.FlushLsn())
+	}
+}
+
+func TestTrimCrashBeforeRemove(t *testing.T) {
+	a, dir := filled(t, at(7000))
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := controlfile.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.LocalStartLsn = 0x20000
+	if err := controlfile.Save(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(dir, walstore.WalRecordEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	if b.LocalStartLsn() != 0x20000 || b.FlushLsn() != at(7000) || segments(t, dir) != 2 {
+		t.Fatalf("local=%s flush=%s segments=%d", b.LocalStartLsn(), b.FlushLsn(), segments(t, dir))
 	}
 }

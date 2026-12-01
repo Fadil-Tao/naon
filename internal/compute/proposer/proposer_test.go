@@ -474,3 +474,62 @@ func TestRecoveryReadFails(t *testing.T) {
 		t.Fatalf("write: got %v, want ErrNotElected", err)
 	}
 }
+
+func trimmedDonor(t *testing.T, a *acceptor.Acceptor) {
+	t.Helper()
+	var data []byte
+	for i := range 5000 {
+		data = append(data, rec(t, i+1)...)
+	}
+	end := at(5000)
+	if _, err := a.Append(protocol.AppendRequest{Term: 1, BeginLsn: start, CommitLsn: end, Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	a.SetRemoteConsistentLsn(end)
+	if err := a.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	if a.LocalStartLsn() <= start {
+		t.Fatalf("donor not trimmed: local start %s", a.LocalStartLsn())
+	}
+}
+
+func TestTrimmedLaggardSkipped(t *testing.T) {
+	nodes, sks := cluster(t)
+	A, B, C := nodes[0], nodes[1], nodes[2]
+	C.down = true
+	p := elected(t, sks)
+	var data []byte
+	for i := range 5000 {
+		data = append(data, rec(t, i+1)...)
+	}
+	end, err := p.Write(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []*node{A, B} {
+		n.SetRemoteConsistentLsn(end)
+		if err := n.Trim(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	C.down = false
+	p2 := elected(t, sks)
+	if got := write(t, p2, 9999); got != end+recLen || p2.CommitLsn() != got {
+		t.Fatalf("end=%s commit=%s, want %s", got, p2.CommitLsn(), end+recLen)
+	}
+	if C.appends != 0 || C.FlushLsn() != start || len(C.TermHistory()) != 0 {
+		t.Fatalf("laggard touched: appends=%d flush=%s history=%v", C.appends, C.FlushLsn(), C.TermHistory())
+	}
+}
+
+func TestTrimmedMajorityNoQuorum(t *testing.T) {
+	nodes, sks := cluster(t)
+	A := nodes[0]
+	mustElect(t, A.Acceptor, 1, start, protocol.TermHistory{firstTerm})
+	trimmedDonor(t, A.Acceptor)
+	p := New(tenant, timeline, sks)
+	if err := p.Elect(); !errors.Is(err, ErrNoQuorum) {
+		t.Fatalf("got %v, want ErrNoQuorum", err)
+	}
+}

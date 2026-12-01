@@ -84,6 +84,10 @@ func (a *Acceptor) CommitLsn() lsn.Lsn { return a.commit }
 
 func (a *Acceptor) RemoteConsistentLsn() lsn.Lsn { return a.remote }
 
+func (a *Acceptor) LocalStartLsn() lsn.Lsn { return a.wal.Start() }
+
+func (a *Acceptor) TimelineStartLsn() lsn.Lsn { return a.state.TimelineStartLsn }
+
 func (a *Acceptor) CommitChanged() <-chan struct{} { return a.changed }
 
 func (a *Acceptor) SetRemoteConsistentLsn(l lsn.Lsn) { a.remote = max(a.remote, l) }
@@ -111,6 +115,7 @@ func (a *Acceptor) Vote(m protocol.VoteRequest) (protocol.VoteResponse, error) {
 		Term:             a.state.Term,
 		FlushLsn:         a.wal.FlushLsn(),
 		TimelineStartLsn: a.state.TimelineStartLsn,
+		LocalStartLsn:    a.wal.Start(),
 		TermHistory:      a.TermHistory(),
 	}
 	if m.Term > a.state.Term {
@@ -192,6 +197,19 @@ func (a *Acceptor) Checkpoint() error {
 	st := a.state
 	st.CommitLsn, st.RemoteConsistentLsn = a.commit, a.remote
 	return a.save(st)
+}
+
+func (a *Acceptor) Trim() error {
+	floor := a.wal.SegmentFloor(min(a.remote, a.commit, a.wal.FlushLsn()))
+	if floor <= a.wal.Start() {
+		return nil
+	}
+	st := a.state
+	st.LocalStartLsn, st.CommitLsn, st.RemoteConsistentLsn = floor, a.commit, a.remote
+	if err := a.save(st); err != nil {
+		return err
+	}
+	return a.wal.RemoveBefore(floor)
 }
 
 func (a *Acceptor) Close() error {

@@ -23,6 +23,7 @@ type VoteResponse struct {
 	Granted          bool
 	FlushLsn         lsn.Lsn
 	TimelineStartLsn lsn.Lsn
+	LocalStartLsn    lsn.Lsn
 	TermHistory      TermHistory
 }
 

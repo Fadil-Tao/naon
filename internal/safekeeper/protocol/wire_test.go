@@ -23,7 +23,7 @@ func messages() []struct {
 		{TagGreeting, Greeting{Tenant: ids.NewTenantID(), Timeline: ids.NewTimelineID()}},
 		{TagGreetingResponse, GreetingResponse{Term: 7}},
 		{TagVoteRequest, VoteRequest{Term: 1<<63 + 5}},
-		{TagVoteResponse, VoteResponse{Term: 4, Granted: true, FlushLsn: 0x3000, TimelineStartLsn: 0x100, TermHistory: hist}},
+		{TagVoteResponse, VoteResponse{Term: 4, Granted: true, FlushLsn: 0x3000, TimelineStartLsn: 0x100, LocalStartLsn: 0x1000, TermHistory: hist}},
 		{TagProposerElected, ProposerElected{Term: 4, StartLsn: 0x2000, TermHistory: hist}},
 		{TagElectedResponse, ElectedResponse{}},
 		{TagAppendRequest, AppendRequest{Term: 4, BeginLsn: 0x2000, CommitLsn: 0x1800, Data: []byte("records")}},
