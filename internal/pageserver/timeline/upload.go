@@ -30,7 +30,7 @@ func (t *Timeline) requestUpload() {
 }
 
 func (t *Timeline) UploadAndWait(ctx context.Context) error {
-	if t.plugins.Remote == nil {
+	if t.dependencies.Remote == nil {
 		return nil
 	}
 	if err := t.FlushAndWait(ctx); err != nil {
@@ -42,7 +42,7 @@ func (t *Timeline) UploadAndWait(ctx context.Context) error {
 
 func (t *Timeline) uploadLoop() {
 	defer close(t.upDone)
-	if t.plugins.Remote == nil {
+	if t.dependencies.Remote == nil {
 		<-t.stopCh
 		return
 	}
@@ -73,7 +73,7 @@ func (t *Timeline) uploadLoop() {
 }
 
 func (t *Timeline) syncRemote(ctx context.Context) error {
-	st := t.plugins.Remote
+	st := t.dependencies.Remote
 	base := remote.TimelinePath(t.tenant, t.id)
 	if t.remoteLayers == nil {
 		b, err := st.Get(ctx, base+"/"+remote.IndexPartName)

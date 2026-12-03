@@ -16,14 +16,14 @@ type KeySpaceFunc func(ctx context.Context, t *Timeline, at lsn.Lsn) (key.KeySpa
 var ErrNoKeySpace = errors.New("timeline: no KeySpace configured")
 
 func (t *Timeline) CreateImageLayers(ctx context.Context) (int, error) {
-	if t.plugins.KeySpace == nil {
+	if t.dependencies.KeySpace == nil {
 		return 0, ErrNoKeySpace
 	}
 	t.imageMu.Lock()
 	defer t.imageMu.Unlock()
 
 	at := t.DiskConsistentLsn()
-	ks, err := t.plugins.KeySpace(ctx, t, at)
+	ks, err := t.dependencies.KeySpace(ctx, t, at)
 	if err != nil {
 		return 0, fmt.Errorf("timeline: keyspace @ %s: %w", at, err)
 	}

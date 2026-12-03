@@ -16,7 +16,7 @@ var _ Timeline = (*timeline.Timeline)(nil)
 
 func TestRealTimeline(t *testing.T) {
 	c := newCluster(t, time.Hour)
-	tl, err := timeline.Create(t.TempDir(), c.tenant, c.timeline, timeline.RootMetadata(start, 17), timeline.DefaultConfig(), timeline.Plugins{Redo: walredo.Patch{}})
+	tl, err := timeline.Create(t.TempDir(), c.tenant, c.timeline, timeline.RootMetadata(start, 17), timeline.DefaultConfig(), timeline.Dependencies{Redo: walredo.Patch{}})
 	if err != nil {
 		t.Fatal(err)
 	}

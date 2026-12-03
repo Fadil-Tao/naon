@@ -41,18 +41,18 @@ func DefaultConfig() Config {
 	}
 }
 
-type Plugins struct {
+type Dependencies struct {
 	Redo     Redo
 	KeySpace KeySpaceFunc
 	Remote   remote.Storage
 }
 
 type Timeline struct {
-	tenant  ids.TenantID
-	id      ids.TimelineID
-	dir     string
-	cfg     Config
-	plugins Plugins
+	tenant       ids.TenantID
+	id           ids.TimelineID
+	dir          string
+	cfg          Config
+	dependencies Dependencies
 
 	ancestor    *Timeline
 	ancestorLsn lsn.Lsn
@@ -102,10 +102,10 @@ type Timeline struct {
 	synced        *LsnWaiter
 }
 
-func newTimeline(dir string, tenant ids.TenantID, id ids.TimelineID, meta Metadata, ancestor *Timeline, cfg Config, plugins Plugins) *Timeline {
+func newTimeline(dir string, tenant ids.TenantID, id ids.TimelineID, meta Metadata, ancestor *Timeline, cfg Config, dependencies Dependencies) *Timeline {
 	dcl := meta.DiskConsistentLsn
 	t := &Timeline{
-		tenant: tenant, id: id, dir: dir, cfg: cfg, plugins: plugins,
+		tenant: tenant, id: id, dir: dir, cfg: cfg, dependencies: dependencies,
 		ancestor:       ancestor,
 		ancestorLsn:    meta.AncestorLsn,
 		retain:         make(map[lsn.Lsn]int),

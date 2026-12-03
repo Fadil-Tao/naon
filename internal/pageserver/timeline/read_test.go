@@ -122,7 +122,7 @@ func TestGetBelowGCCutoff(t *testing.T) {
 	meta := RootMetadata(0, 17)
 	meta.DiskConsistentLsn, meta.LatestGCCutoffLsn = 100, 60
 	e := newEnv(t)
-	tl, err := Create(e.dir, e.tenant, e.id, meta, readCfg().Config, readCfg().Plugins)
+	tl, err := Create(e.dir, e.tenant, e.id, meta, readCfg().Config, readCfg().Dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}

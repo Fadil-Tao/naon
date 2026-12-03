@@ -34,7 +34,7 @@ func newEnv(t *testing.T) env {
 
 type opts struct {
 	Config
-	Plugins
+	Dependencies
 }
 
 func testCfg() opts {
@@ -45,7 +45,7 @@ func testCfg() opts {
 
 func (e env) create(t *testing.T, cfg opts) *Timeline {
 	t.Helper()
-	tl, err := Create(e.dir, e.tenant, e.id, RootMetadata(0, 17), cfg.Config, cfg.Plugins)
+	tl, err := Create(e.dir, e.tenant, e.id, RootMetadata(0, 17), cfg.Config, cfg.Dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func (e env) create(t *testing.T, cfg opts) *Timeline {
 
 func (e env) load(t *testing.T, cfg opts) (*Timeline, error) {
 	t.Helper()
-	tl, err := Load(e.dir, e.tenant, e.id, nil, cfg.Config, cfg.Plugins)
+	tl, err := Load(e.dir, e.tenant, e.id, nil, cfg.Config, cfg.Dependencies)
 	if err == nil {
 		t.Cleanup(tl.Stop)
 	}
@@ -720,7 +720,7 @@ func TestLoadBoundary(t *testing.T) {
 
 func TestLoadErrors(t *testing.T) {
 	t.Run("no metadata", func(t *testing.T) {
-		_, err := Load(t.TempDir(), ids.NewTenantID(), ids.NewTimelineID(), nil, testCfg().Config, testCfg().Plugins)
+		_, err := Load(t.TempDir(), ids.NewTenantID(), ids.NewTimelineID(), nil, testCfg().Config, testCfg().Dependencies)
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("err = %v", err)
 		}
@@ -729,7 +729,7 @@ func TestLoadErrors(t *testing.T) {
 		e := newEnv(t)
 		e.create(t, testCfg()).Stop()
 		os.WriteFile(filepath.Join(e.dir, MetadataFileName), []byte("junk"), 0o644)
-		if _, err := Load(e.dir, e.tenant, e.id, nil, testCfg().Config, testCfg().Plugins); !errors.Is(err, ErrBadMetadata) {
+		if _, err := Load(e.dir, e.tenant, e.id, nil, testCfg().Config, testCfg().Dependencies); !errors.Is(err, ErrBadMetadata) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -739,7 +739,7 @@ func TestLoadErrors(t *testing.T) {
 		ingest(t, tl, []op{{k: 0, lsn: 5, init: true, text: "a"}})
 		flush(t, tl)
 		tl.Stop()
-		_, err := Load(e.dir, e.tenant, ids.NewTimelineID(), nil, testCfg().Config, testCfg().Plugins)
+		_, err := Load(e.dir, e.tenant, ids.NewTimelineID(), nil, testCfg().Config, testCfg().Dependencies)
 		if err == nil || !strings.Contains(err.Error(), "belongs to") {
 			t.Fatalf("err = %v", err)
 		}
@@ -755,7 +755,7 @@ func TestLoadErrors(t *testing.T) {
 		b, _ := os.ReadFile(path)
 		b[10] ^= 0xFF
 		os.WriteFile(path, b, 0o644)
-		if _, err := Load(e.dir, e.tenant, e.id, nil, testCfg().Config, testCfg().Plugins); !errors.Is(err, layer.ErrBadSummary) {
+		if _, err := Load(e.dir, e.tenant, e.id, nil, testCfg().Config, testCfg().Dependencies); !errors.Is(err, layer.ErrBadSummary) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -780,12 +780,12 @@ func TestLoadErrors(t *testing.T) {
 func TestCreateErrors(t *testing.T) {
 	e := newEnv(t)
 	e.create(t, testCfg())
-	if _, err := Create(e.dir, e.tenant, e.id, RootMetadata(0, 17), testCfg().Config, testCfg().Plugins); !errors.Is(err, os.ErrExist) {
+	if _, err := Create(e.dir, e.tenant, e.id, RootMetadata(0, 17), testCfg().Config, testCfg().Dependencies); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("second create: %v", err)
 	}
 	bad := RootMetadata(0, 17)
 	bad.LatestGCCutoffLsn = 5
-	if _, err := Create(filepath.Join(t.TempDir(), "x"), e.tenant, e.id, bad, testCfg().Config, testCfg().Plugins); !errors.Is(err, ErrInvalidMetadata) {
+	if _, err := Create(filepath.Join(t.TempDir(), "x"), e.tenant, e.id, bad, testCfg().Config, testCfg().Dependencies); !errors.Is(err, ErrInvalidMetadata) {
 		t.Fatalf("invalid metadata: %v", err)
 	}
 }

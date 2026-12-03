@@ -128,7 +128,7 @@ func TestBackgroundStopDuringImageBuild(t *testing.T) {
 		<-ctx.Done()
 		return key.KeySpace{}, ctx.Err()
 	}
-	tl, err := Create(newEnv(t).dir, [16]byte{1}, [16]byte{2}, RootMetadata(0, 17), cfg.Config, cfg.Plugins)
+	tl, err := Create(newEnv(t).dir, [16]byte{1}, [16]byte{2}, RootMetadata(0, 17), cfg.Config, cfg.Dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}

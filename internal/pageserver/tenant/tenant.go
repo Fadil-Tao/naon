@@ -32,10 +32,10 @@ var (
 )
 
 type Tenant struct {
-	id      ids.TenantID
-	dir     string
-	cfg     timeline.Config
-	plugins timeline.Plugins
+	id           ids.TenantID
+	dir          string
+	cfg          timeline.Config
+	dependencies timeline.Dependencies
 
 	mu        sync.RWMutex
 	timelines map[ids.TimelineID]*timeline.Timeline
@@ -43,13 +43,13 @@ type Tenant struct {
 	stopped   bool
 }
 
-func Open(ctx context.Context, dir string, id ids.TenantID, cfg timeline.Config, plugins timeline.Plugins) (*Tenant, error) {
+func Open(ctx context.Context, dir string, id ids.TenantID, cfg timeline.Config, dependencies timeline.Dependencies) (*Tenant, error) {
 	tlDir := filepath.Join(dir, timelinesDir)
 	if err := os.MkdirAll(tlDir, 0o755); err != nil {
 		return nil, fmt.Errorf("tenant: create %s: %w", tlDir, err)
 	}
-	t := &Tenant{id: id, dir: dir, cfg: cfg, plugins: plugins, timelines: make(map[ids.TimelineID]*timeline.Timeline)}
-	if plugins.Remote != nil {
+	t := &Tenant{id: id, dir: dir, cfg: cfg, dependencies: dependencies, timelines: make(map[ids.TimelineID]*timeline.Timeline)}
+	if dependencies.Remote != nil {
 		if err := t.restoreMissing(ctx); err != nil {
 			return nil, err
 		}
@@ -106,7 +106,7 @@ func (t *Tenant) loadAll() error {
 				}
 				parent = p
 			}
-			tl, err := timeline.Load(t.timelinePath(id), t.id, id, parent, t.cfg, t.plugins)
+			tl, err := timeline.Load(t.timelinePath(id), t.id, id, parent, t.cfg, t.dependencies)
 			if err != nil {
 				return fmt.Errorf("tenant: load timeline %s: %w", id, err)
 			}
@@ -216,7 +216,7 @@ func (t *Tenant) install(id ids.TimelineID, meta timeline.Metadata, parent *time
 	if err := iox.SyncDir(filepath.Dir(final)); err != nil {
 		return nil, err
 	}
-	tl, err := timeline.Load(final, t.id, id, parent, t.cfg, t.plugins)
+	tl, err := timeline.Load(final, t.id, id, parent, t.cfg, t.dependencies)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +250,7 @@ func (t *Tenant) Shutdown(ctx context.Context) error {
 }
 
 func (t *Tenant) restoreMissing(ctx context.Context) error {
-	names, err := t.plugins.Remote.List(ctx, remote.TimelinesPath(t.id))
+	names, err := t.dependencies.Remote.List(ctx, remote.TimelinesPath(t.id))
 	if err != nil {
 		return fmt.Errorf("tenant: list remote timelines: %w", err)
 	}
@@ -267,7 +267,7 @@ func (t *Tenant) restoreMissing(ctx context.Context) error {
 		if err := os.RemoveAll(tmp); err != nil {
 			return err
 		}
-		if _, err := timeline.Restore(ctx, t.plugins.Remote, tmp, t.id, id); err != nil {
+		if _, err := timeline.Restore(ctx, t.dependencies.Remote, tmp, t.id, id); err != nil {
 			return fmt.Errorf("tenant: restore %s: %w", id, err)
 		}
 		if err := os.RemoveAll(final); err != nil {

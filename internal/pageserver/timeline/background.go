@@ -23,7 +23,7 @@ func (t *Timeline) backgroundLoop() {
 				t.reportBackground(err)
 			}
 		case <-t.flushedCh:
-			if t.plugins.KeySpace == nil {
+			if t.dependencies.KeySpace == nil {
 				continue
 			}
 			if _, err := t.CreateImageLayers(t.bgCtx); err != nil {

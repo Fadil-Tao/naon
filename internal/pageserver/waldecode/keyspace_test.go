@@ -16,7 +16,7 @@ import (
 	"github.com/Fadil-Tao/naon/internal/pageserver/value"
 )
 
-func newTL(t *testing.T, c timeline.Config, p timeline.Plugins) *timeline.Timeline {
+func newTL(t *testing.T, c timeline.Config, p timeline.Dependencies) *timeline.Timeline {
 	t.Helper()
 	tl, err := timeline.Create(filepath.Join(t.TempDir(), "tl"), ids.NewTenantID(), ids.NewTimelineID(), timeline.RootMetadata(0, 0), c, p)
 	if err != nil {
@@ -36,7 +36,7 @@ func page1(n uint32, size int) []byte {
 func TestSQLiteKeySpace(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	tl := newTL(t, cfg(), plugins)
+	tl := newTL(t, cfg(), dependencies)
 	if ks, err := SQLiteKeySpace(ctx, tl, 0); err != nil || !ks.IsEmpty() {
 		t.Fatalf("empty database: %v %v", ks, err)
 	}
@@ -73,7 +73,7 @@ func TestImageCreationFromSQLiteWAL(t *testing.T) {
 		c := cfg()
 		c.ImageCreationThreshold = 1 + r.Intn(3)
 		c.ImageTargetSize = uint64(1+r.Intn(nPages)) * key.PageSize
-		p := plugins
+		p := dependencies
 		p.KeySpace = SQLiteKeySpace
 		dir := filepath.Join(t.TempDir(), "tl")
 		tenant, id := ids.NewTenantID(), ids.NewTimelineID()

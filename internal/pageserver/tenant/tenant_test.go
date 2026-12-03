@@ -25,13 +25,13 @@ func pg(n uint32) key.Key { return key.Key{Field4: 16400, Field6: n} }
 
 type opts struct {
 	timeline.Config
-	timeline.Plugins
+	timeline.Dependencies
 }
 
 func testCfg() opts {
 	c := timeline.DefaultConfig()
 	c.FlushRetryDelay = time.Millisecond
-	return opts{Config: c, Plugins: timeline.Plugins{Redo: timeline.TestRedo}}
+	return opts{Config: c, Dependencies: timeline.Dependencies{Redo: timeline.TestRedo}}
 }
 
 func ctx5(t testing.TB) context.Context {
@@ -51,7 +51,7 @@ func newEnv(t *testing.T) env {
 
 func (e env) open(t testing.TB, cfg opts) *Tenant {
 	t.Helper()
-	tn, err := Open(context.Background(), e.dir, e.tenant, cfg.Config, cfg.Plugins)
+	tn, err := Open(context.Background(), e.dir, e.tenant, cfg.Config, cfg.Dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestOpenCleansAndRejects(t *testing.T) {
 	os.WriteFile(filepath.Join(leftover, "junk"), []byte("x"), 0o644)
 	os.MkdirAll(filepath.Join(tlDir, "not-a-timeline"), 0o755)
 	os.WriteFile(filepath.Join(tlDir, "README"), []byte("x"), 0o644)
-	tn2, err := Open(context.Background(), e.dir, e.tenant, testCfg().Config, testCfg().Plugins)
+	tn2, err := Open(context.Background(), e.dir, e.tenant, testCfg().Config, testCfg().Dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +414,7 @@ func TestOpenCleansAndRejects(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(tlDir, main.ID().String())); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(context.Background(), e.dir, e.tenant, testCfg().Config, testCfg().Plugins); !errors.Is(err, ErrMissingParent) {
+	if _, err := Open(context.Background(), e.dir, e.tenant, testCfg().Config, testCfg().Dependencies); !errors.Is(err, ErrMissingParent) {
 		t.Fatalf("missing parent: %v", err)
 	}
 }

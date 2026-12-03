@@ -17,7 +17,7 @@ import (
 var _ Reader = (*timeline.Timeline)(nil)
 
 func TestRealTimeline(t *testing.T) {
-	tl, err := timeline.Create(t.TempDir(), ids.NewTenantID(), ids.NewTimelineID(), timeline.RootMetadata(0x100, 17), timeline.DefaultConfig(), timeline.Plugins{Redo: walredo.Patch{}})
+	tl, err := timeline.Create(t.TempDir(), ids.NewTenantID(), ids.NewTimelineID(), timeline.RootMetadata(0x100, 17), timeline.DefaultConfig(), timeline.Dependencies{Redo: walredo.Patch{}})
 	if err != nil {
 		t.Fatal(err)
 	}
