@@ -60,18 +60,20 @@ services:
       interval: 1s
       retries: 30
 
-  naon:
+  controlplane:
     <<: *naon
-    profiles: ["cli"]
-    entrypoint: ["naon"]
-    environment:
-      NAON_CONFIG: /state/naon.toml
-      NAON_PAGESERVER: pageserver:64000=http://pageserver:9898
-      NAON_SAFEKEEPERS: sk1:5454=http://sk1:7676,sk2:5454=http://sk2:7676,sk3:5454=http://sk3:7676
+    command: ["controlplane", "-D", "/data"]
     volumes:
-      - naon-state:/state
-    stdin_open: true
-    tty: true
+      - controlplane-data:/data
+    configs:
+      - source: controlplane-toml
+        target: /data/controlplane.toml
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "8080"]
+      interval: 1s
+      retries: 30
     depends_on:
       sk1: { condition: service_healthy }
       sk2: { condition: service_healthy }
@@ -79,6 +81,15 @@ services:
       pageserver: { condition: service_healthy }
 
 configs:
+  controlplane-toml:
+    content: |
+      listen_http_addr = "0.0.0.0:8080"
+      pageserver = { addr = "pageserver:64000", http = "http://pageserver:9898" }
+      safekeepers = [
+        { addr = "sk1:5454", http = "http://sk1:7676" },
+        { addr = "sk2:5454", http = "http://sk2:7676" },
+        { addr = "sk3:5454", http = "http://sk3:7676" },
+      ]
   pageserver-toml:
     content: |
       listen_pg_addr   = "0.0.0.0:64000"
@@ -95,4 +106,4 @@ volumes:
   sk2-data:
   sk3-data:
   pageserver-data:
-  naon-state:
+  controlplane-data:

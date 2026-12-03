@@ -46,6 +46,3 @@ __debug_bin*
 .DS_Store
 Thumbs.db
 *.log
-
-# naon CLI local state
-/.naon/

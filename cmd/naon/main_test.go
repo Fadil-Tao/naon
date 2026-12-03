@@ -3,34 +3,63 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"flag"
 	"io"
-	"path/filepath"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
-	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
+	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 )
 
-func memoryDB(t *testing.T) *sql.DB {
+func server(t *testing.T) string {
 	t.Helper()
-	db, err := sql.Open("sqlite3", ":memory:")
+	c := cptest.New(t)
+	cfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}}
+	for _, sk := range c.Safekeepers {
+		cfg.Safekeepers = append(cfg.Safekeepers, controlplane.Service{Addr: sk.Addr, HTTP: sk.HTTP})
+	}
+	cp, err := controlplane.Open(t.TempDir(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
-	return db
+	computes := controlplane.NewComputes(cp)
+	srv := httptest.NewServer(httpapi.Handler(cp, computes))
+	t.Cleanup(func() {
+		srv.Close()
+		computes.Close()
+	})
+	return srv.URL
 }
 
-func runShell(t *testing.T, db *sql.DB, input string, interactive bool) (string, error) {
+func naon(t *testing.T, host, stdin string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	err := shell(strings.NewReader(input), &out, db, func() lsn.Lsn { return 0x4170 }, interactive)
+	err := run(context.Background(), append([]string{"-host", host}, args...), strings.NewReader(stdin), &out)
+	return out.String(), err
+}
+
+func shellSession(t *testing.T) *session {
+	t.Helper()
+	host := server(t)
+	if _, err := naon(t, host, "", "db", "create", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := openSession(context.Background(), httpapi.NewClient(host), "shop", "main", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func runShell(t *testing.T, s *session, input string, interactive bool) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	err := shell(context.Background(), strings.NewReader(input), &out, s, interactive)
 	return out.String(), err
 }
 
@@ -62,8 +91,8 @@ func TestSplitStatements(t *testing.T) {
 }
 
 func TestShellPrintsRows(t *testing.T) {
-	db := memoryDB(t)
-	out, err := runShell(t, db, "CREATE TABLE t(x, y);\nINSERT INTO t VALUES (1, 'one'),\n (2, NULL);\nSELECT x, y FROM t ORDER BY x;\nSELECT x'6869'", false)
+	s := shellSession(t)
+	out, err := runShell(t, s, "CREATE TABLE t(x, y);\nINSERT INTO t VALUES (1, 'one'),\n (2, NULL);\nSELECT x, y FROM t ORDER BY x;\nSELECT x'6869'", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,33 +103,83 @@ func TestShellPrintsRows(t *testing.T) {
 }
 
 func TestShellErrors(t *testing.T) {
-	db := memoryDB(t)
-	out, err := runShell(t, db, "SELEC 1;\nSELECT 2;\n", false)
+	s := shellSession(t)
+	out, err := runShell(t, s, "SELEC 1;\nSELECT 2;\n", false)
 	if err == nil || !strings.Contains(err.Error(), "syntax error") || out != "" {
 		t.Fatalf("script mode = %q, %v; want stop at first error", out, err)
 	}
-	out, err = runShell(t, db, "SELEC 1;\nSELECT 2;\n", true)
+	out, err = runShell(t, s, "SELEC 1;\nSELECT 2;\n", true)
 	if err != nil || !strings.Contains(out, "error:") || !strings.Contains(out, "2\n2\n") {
 		t.Fatalf("interactive = %q, %v; want error printed then continue", out, err)
+	}
+	out, err = runShell(t, s, "BEGIN;\n", true)
+	if err != nil || !strings.Contains(out, "error:") {
+		t.Fatalf("BEGIN = %q, %v; want an error", out, err)
 	}
 }
 
 func TestShellMetaCommands(t *testing.T) {
-	db := memoryDB(t)
-	out, err := runShell(t, db, ".lsn\n.help\n.what\n.quit\nSELECT 1;\n", false)
+	s := shellSession(t)
+	start := s.lsn
+	out, err := runShell(t, s, ".lsn\n.help\n.what\n.quit\nSELECT 1;\n", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out, "0/4170\n") || !strings.Contains(out, ".quit") || !strings.Contains(out, "unknown command .what") || strings.Contains(out, "\n1\n") {
+	if !strings.HasPrefix(out, start+"\n") || !strings.Contains(out, ".quit") || !strings.Contains(out, "unknown command .what") || strings.Contains(out, "\n1\n") {
 		t.Fatalf("output = %q", out)
 	}
-	out, _ = runShell(t, db, "SELECT\n1;\n", true)
+	out, _ = runShell(t, s, "SELECT\n1;\n", true)
 	if !strings.Contains(out, "naon> ") || !strings.Contains(out, "  ...> ") {
 		t.Fatalf("prompts missing: %q", out)
 	}
-	out, _ = runShell(t, db, "SELECT 1;\n.lsn\nSELECT 'x\n.lsn';\n", false)
-	if strings.Count(out, "0/4170") != 1 || !strings.Contains(out, "x\n.lsn") {
-		t.Fatalf("meta command inside a statement: %q", out)
+	out, _ = runShell(t, s, "CREATE TABLE t(x);\n.lsn\nSELECT 'x\n.lsn';\n", false)
+	if s.lsn == start || strings.Count(out, s.lsn) != 1 || !strings.Contains(out, "x\n.lsn") {
+		t.Fatalf("meta command inside a statement: %q (lsn %s, was %s)", out, s.lsn, start)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	host := server(t)
+	out, err := naon(t, host, "", "db", "create", "shop")
+	if err != nil || !strings.HasPrefix(out, "created shop (tenant ") || !strings.HasSuffix(out, "branch main at 0/100\n") {
+		t.Fatalf("create = %q, %v", out, err)
+	}
+	if _, err := naon(t, host, "CREATE TABLE t(x);\nINSERT INTO t VALUES (1);\n", "db", "shell", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	out, err = naon(t, host, "", "db", "branch", "shop", "dev")
+	if err != nil || !strings.HasPrefix(out, "created branch dev from main at ") {
+		t.Fatalf("branch = %q, %v", out, err)
+	}
+	at := strings.TrimSpace(strings.TrimPrefix(out, "created branch dev from main at "))
+	if _, err := naon(t, host, "INSERT INTO t VALUES (2);\n", "db", "shell", "shop"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"db", "shell", "shop", "-branch", "dev"}, "x\n1\n"},
+		{[]string{"db", "shell", "shop"}, "x\n1\n2\n"},
+		{[]string{"db", "shell", "shop", "-at", at}, "x\n1\n"},
+	} {
+		if out, err := naon(t, host, "SELECT x FROM t ORDER BY x;\n", c.args...); err != nil || out != c.want {
+			t.Fatalf("%v = %q, %v; want %q", c.args, out, err, c.want)
+		}
+	}
+
+	out, err = naon(t, host, "", "db", "list")
+	if err != nil || out != "shop\tdev, main\n" {
+		t.Fatalf("list = %q, %v", out, err)
+	}
+	out, err = naon(t, host, "", "db", "show", "shop")
+	if err != nil || !strings.Contains(out, "BRANCH") || !strings.Contains(out, "dev     main") || strings.Count(out, "3/3") != 2 {
+		t.Fatalf("show = %q, %v", out, err)
+	}
+	out, err = naon(t, host, "", "db", "url", "shop", "-branch", "dev")
+	if err != nil || out != host+"/v1/databases/shop/branches/dev\n" {
+		t.Fatalf("url = %q, %v", out, err)
 	}
 }
 
@@ -120,81 +199,25 @@ func TestPositional(t *testing.T) {
 	}
 }
 
-func TestParseService(t *testing.T) {
-	s, err := parseService("sk1:5454=http://sk1:7676/")
-	if err != nil || s.Addr != "sk1:5454" || s.HTTP != "http://sk1:7676" {
-		t.Fatalf("parse = %+v, %v", s, err)
-	}
-	for _, bad := range []string{"sk1:5454", "=http://x", "sk1:5454="} {
-		if _, err := parseService(bad); err == nil {
-			t.Fatalf("%q parsed", bad)
-		}
-	}
-}
-
-func TestConfigFromEnv(t *testing.T) {
-	config := filepath.Join(t.TempDir(), "naon.toml")
-	var out bytes.Buffer
-	t.Setenv("NAON_PAGESERVER", "ps:64000=http://ps:9898")
-	t.Setenv("NAON_SAFEKEEPERS", "sk1:5454=http://sk1:7676, sk2:5454=http://sk2:7676,")
-	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); err != nil {
-		t.Fatalf("db list with env config: %v", err)
-	}
-	cp, err := controlplane.Load(config)
-	if err != nil {
-		t.Fatalf("config not written: %v", err)
-	}
-	cfg := cp.Config()
-	want := []controlplane.Service{{Addr: "sk1:5454", HTTP: "http://sk1:7676"}, {Addr: "sk2:5454", HTTP: "http://sk2:7676"}}
-	if cfg.Pageserver.Addr != "ps:64000" || cfg.Pageserver.HTTP != "http://ps:9898" || !slices.Equal(cfg.Safekeepers, want) {
-		t.Fatalf("config = %+v", cfg)
-	}
-
-	t.Setenv("NAON_PAGESERVER", "ps:1=http://elsewhere:1")
-	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); err != nil {
-		t.Fatal(err)
-	}
-	if cp, _ := controlplane.Load(config); cp.Config().Pageserver.Addr != "ps:64000" {
-		t.Fatal("existing config was overwritten from env")
-	}
-
-	for name, env := range map[string][2]string{
-		"bad pageserver": {"nonsense", "sk:1=http://sk:2"},
-		"bad safekeeper": {"ps:1=http://ps:2", "nonsense"},
-		"no safekeepers": {"ps:1=http://ps:2", ""},
-	} {
-		t.Setenv("NAON_PAGESERVER", env[0])
-		t.Setenv("NAON_SAFEKEEPERS", env[1])
-		fresh := filepath.Join(t.TempDir(), "naon.toml")
-		if err := run(context.Background(), []string{"-config", fresh, "db", "list"}, nil, &out); err == nil {
-			t.Fatalf("%s: config created", name)
-		}
-	}
-}
-
 func TestRunUsage(t *testing.T) {
-	config := filepath.Join(t.TempDir(), "naon.toml")
-	var out bytes.Buffer
-	for _, args := range [][]string{nil, {"db"}, {"db", "drop", "x"}, {"what"}, {"-bad"}, {"-config", config, "init", "extra"}} {
-		if err := run(context.Background(), args, nil, &out); !errors.Is(err, errUsage) && !errors.Is(err, controlplane.ErrNoConfig) {
+	host := server(t)
+	for _, args := range [][]string{nil, {"db"}, {"db", "drop", "x"}, {"what", "x"}, {"-bad"}, {"db", "create"},
+		{"db", "shell", "shop", "-at", "zz"}, {"db", "branch", "shop", "dev", "-at", "zz"}} {
+		if _, err := naon(t, host, "", args...); !errors.Is(err, errUsage) {
 			t.Fatalf("run %v: %v, want usage error", args, err)
 		}
 	}
-	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); !errors.Is(err, controlplane.ErrNoConfig) {
-		t.Fatalf("db list without init: %v", err)
+	for _, args := range [][]string{{"db", "show", "shop"}, {"db", "shell", "shop"}} {
+		if _, err := naon(t, host, "", args...); err == nil || !strings.Contains(err.Error(), "unknown database") {
+			t.Fatalf("%v on unknown db: %v", args, err)
+		}
 	}
-	err := run(context.Background(), []string{"-config", config, "init", "-pageserver", "ps:1=http://ps:2", "-safekeeper", "sk:1=http://sk:2"}, nil, &out)
-	if err != nil || !strings.Contains(out.String(), "1 safekeepers") {
-		t.Fatalf("init = %v, %q", err, out.String())
+	if _, err := naon(t, "http://127.0.0.1:1", "", "db", "list"); err == nil {
+		t.Fatal("list against a dead host succeeded")
 	}
-	out.Reset()
-	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); err != nil || out.Len() != 0 {
-		t.Fatalf("db list = %q, %v", out.String(), err)
-	}
-	if err := run(context.Background(), []string{"-config", config, "db", "shell", "shop", "-at", "zz"}, nil, &out); !errors.Is(err, errUsage) {
-		t.Fatalf("bad -at: %v", err)
-	}
-	if err := run(context.Background(), []string{"-config", config, "db", "show", "shop"}, nil, &out); !errors.Is(err, controlplane.ErrNoDatabase) {
-		t.Fatalf("show unknown: %v", err)
+	t.Setenv("NAON_HOST", host)
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"db", "list"}, nil, &out); err != nil || out.Len() != 0 {
+		t.Fatalf("list via NAON_HOST = %q, %v", out.String(), err)
 	}
 }

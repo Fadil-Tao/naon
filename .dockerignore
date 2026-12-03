@@ -1,6 +1,7 @@
 .git
-.naon
 *.log
 *.test
 /naon
 /pageserver
+/controlplane
+/safekeeper

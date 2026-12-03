@@ -7,7 +7,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/BurntSushi/toml"
 
@@ -19,14 +18,15 @@ const (
 	DefaultBranch      = "main"
 	DefaultSegmentSize = 16 << 20
 	StartLsn           = lsn.Lsn(0x100)
+	StateFileName      = "state.toml"
+	maxNameLen         = 63
 )
 
 var (
-	ErrNoConfig     = errors.New("controlplane: no config, run naon init first")
-	ErrConfigExists = errors.New("controlplane: config already exists")
-	ErrNoDatabase   = errors.New("controlplane: unknown database")
-	ErrNoBranch     = errors.New("controlplane: unknown branch")
-	ErrBadConfig    = errors.New("controlplane: bad config")
+	ErrNoDatabase = errors.New("controlplane: unknown database")
+	ErrNoBranch   = errors.New("controlplane: unknown branch")
+	ErrBadConfig  = errors.New("controlplane: bad config")
+	ErrBadName    = errors.New("controlplane: names are 1-63 letters, digits, - or _")
 )
 
 type Service struct {
@@ -46,10 +46,9 @@ type Database struct {
 }
 
 type Config struct {
-	SegmentSize uint64              `toml:"segment_size"`
-	Pageserver  Service             `toml:"pageserver"`
-	Safekeepers []Service           `toml:"safekeepers"`
-	Databases   map[string]Database `toml:"databases"`
+	SegmentSize uint64
+	Pageserver  Service
+	Safekeepers []Service
 }
 
 func (c *Config) validate() error {
@@ -67,43 +66,28 @@ func (c *Config) validate() error {
 	return nil
 }
 
-func Init(path string, cfg Config) error {
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("%w: %s", ErrConfigExists, path)
-	}
-	if cfg.SegmentSize == 0 {
-		cfg.SegmentSize = DefaultSegmentSize
-	}
-	if err := cfg.validate(); err != nil {
-		return err
-	}
-	return save(path, &cfg)
+type state struct {
+	Databases map[string]Database `toml:"databases"`
 }
 
-func load(path string) (*Config, error) {
-	var cfg Config
-	md, err := toml.DecodeFile(path, &cfg)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: %s", ErrNoConfig, path)
-	}
-	if err != nil {
+func loadState(path string) (*state, error) {
+	st := &state{}
+	md, err := toml.DecodeFile(path, st)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrBadConfig, path, err)
 	}
 	if keys := md.Undecoded(); len(keys) > 0 {
 		return nil, fmt.Errorf("%w: %s: unknown keys %v", ErrBadConfig, path, keys)
 	}
-	if err := cfg.validate(); err != nil {
-		return nil, err
+	if st.Databases == nil {
+		st.Databases = map[string]Database{}
 	}
-	if cfg.Databases == nil {
-		cfg.Databases = map[string]Database{}
-	}
-	return &cfg, nil
+	return st, nil
 }
 
-func save(path string, cfg *Config) error {
+func saveState(path string, st *state) error {
 	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+	if err := toml.NewEncoder(&buf).Encode(st); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -116,12 +100,16 @@ func save(path string, cfg *Config) error {
 	return os.Rename(tmp, path)
 }
 
-func (c Config) DatabaseNames() []string {
-	return slices.Sorted(maps.Keys(c.Databases))
+func (s *state) clone() map[string]Database {
+	out := make(map[string]Database, len(s.Databases))
+	for name, d := range s.Databases {
+		out[name] = Database{Tenant: d.Tenant, Branches: maps.Clone(d.Branches)}
+	}
+	return out
 }
 
-func (c *Config) resolve(db, branch string) (ids.TenantID, ids.TimelineID, Branch, error) {
-	d, ok := c.Databases[db]
+func (s *state) resolve(db, branch string) (ids.TenantID, ids.TimelineID, Branch, error) {
+	d, ok := s.Databases[db]
 	if !ok {
 		return ids.TenantID{}, ids.TimelineID{}, Branch{}, fmt.Errorf("%w: %s", ErrNoDatabase, db)
 	}
@@ -138,4 +126,16 @@ func (c *Config) resolve(db, branch string) (ids.TenantID, ids.TimelineID, Branc
 		return ids.TenantID{}, ids.TimelineID{}, Branch{}, fmt.Errorf("%w: branch %s/%s: %w", ErrBadConfig, db, branch, err)
 	}
 	return tenant, tl, b, nil
+}
+
+func validName(name string) error {
+	if len(name) == 0 || len(name) > maxNameLen {
+		return fmt.Errorf("%w: %q", ErrBadName, name)
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return fmt.Errorf("%w: %q", ErrBadName, name)
+		}
+	}
+	return nil
 }

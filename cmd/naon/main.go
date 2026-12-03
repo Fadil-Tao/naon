@@ -13,21 +13,25 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/Fadil-Tao/naon/internal/controlplane"
+	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
-const usage = `usage: naon [-config path] <command>
+const (
+	defaultHost   = "http://localhost:8080"
+	defaultBranch = "main"
+)
 
-  init -pageserver addr=http -safekeeper addr=http [-safekeeper ...] [-segment-size n]
+const usage = `usage: naon [-host url] <command>
+
   db create <name>
   db branch <name> <branch> [-from main] [-at lsn]
-  db shell <name> [-branch main] [-at lsn]
   db list
   db show <name>
+  db url <name> [-branch main]
+  db shell <name> [-branch main] [-at lsn]
 
-Without a config file, db commands create one from NAON_PAGESERVER (addr=http)
-and NAON_SAFEKEEPERS (comma-separated addr=http) when those are set.
+-host defaults to NAON_HOST, or ` + defaultHost + ` when unset.
 `
 
 var errUsage = errors.New("bad usage")
@@ -48,96 +52,33 @@ func main() {
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	global := flag.NewFlagSet("naon", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
-	config := global.String("config", envOr("NAON_CONFIG", ".naon/config.toml"), "config file")
+	host := global.String("host", envOr("NAON_HOST", defaultHost), "control plane URL")
 	if err := global.Parse(args); err != nil {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
 	rest := global.Args()
-	switch {
-	case len(rest) >= 1 && rest[0] == "init":
-		return cmdInit(*config, rest[1:], out)
-	case len(rest) >= 2 && rest[0] == "db":
-		cp, err := load(*config)
-		if err != nil {
-			return err
-		}
-		switch rest[1] {
-		case "create":
-			return cmdCreate(ctx, cp, rest[2:], out)
-		case "branch":
-			return cmdBranch(ctx, cp, rest[2:], out)
-		case "shell":
-			return cmdShell(cp, rest[2:], in, out)
-		case "list":
-			return cmdList(cp, rest[2:], out)
-		case "show":
-			return cmdShow(ctx, cp, rest[2:], out)
-		}
+	if len(rest) < 2 || rest[0] != "db" {
+		return errUsage
+	}
+	client := httpapi.NewClient(*host)
+	switch rest[1] {
+	case "create":
+		return cmdCreate(ctx, client, rest[2:], out)
+	case "branch":
+		return cmdBranch(ctx, client, rest[2:], out)
+	case "list":
+		return cmdList(ctx, client, rest[2:], out)
+	case "show":
+		return cmdShow(ctx, client, rest[2:], out)
+	case "url":
+		return cmdURL(client, rest[2:], out)
+	case "shell":
+		return cmdShell(ctx, client, rest[2:], in, out)
 	}
 	return errUsage
 }
 
-func load(path string) (*controlplane.ControlPlane, error) {
-	cp, err := controlplane.Load(path)
-	if !errors.Is(err, controlplane.ErrNoConfig) || os.Getenv("NAON_PAGESERVER") == "" {
-		return cp, err
-	}
-	cfg, err := configFromEnv()
-	if err != nil {
-		return nil, err
-	}
-	if err := controlplane.Init(path, cfg); err != nil {
-		return nil, err
-	}
-	return controlplane.Load(path)
-}
-
-func configFromEnv() (controlplane.Config, error) {
-	var cfg controlplane.Config
-	ps, err := parseService(os.Getenv("NAON_PAGESERVER"))
-	if err != nil {
-		return cfg, fmt.Errorf("NAON_PAGESERVER: %w", err)
-	}
-	cfg.Pageserver = ps
-	for _, v := range strings.Split(os.Getenv("NAON_SAFEKEEPERS"), ",") {
-		if v = strings.TrimSpace(v); v == "" {
-			continue
-		}
-		sk, err := parseService(v)
-		if err != nil {
-			return cfg, fmt.Errorf("NAON_SAFEKEEPERS: %w", err)
-		}
-		cfg.Safekeepers = append(cfg.Safekeepers, sk)
-	}
-	return cfg, nil
-}
-
-func cmdInit(path string, args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var cfg controlplane.Config
-	fs.Func("pageserver", "addr=http", func(v string) error {
-		s, err := parseService(v)
-		cfg.Pageserver = s
-		return err
-	})
-	fs.Func("safekeeper", "addr=http (repeat)", func(v string) error {
-		s, err := parseService(v)
-		cfg.Safekeepers = append(cfg.Safekeepers, s)
-		return err
-	})
-	fs.Uint64Var(&cfg.SegmentSize, "segment-size", controlplane.DefaultSegmentSize, "safekeeper WAL segment size")
-	if _, err := positional(fs, args, 0); err != nil {
-		return err
-	}
-	if err := controlplane.Init(path, cfg); err != nil {
-		return err
-	}
-	fmt.Fprintf(out, "wrote %s: pageserver %s, %d safekeepers\n", path, cfg.Pageserver.Addr, len(cfg.Safekeepers))
-	return nil
-}
-
-func cmdCreate(ctx context.Context, cp *controlplane.ControlPlane, args []string, out io.Writer) error {
+func cmdCreate(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	pos, err := positional(fs, args, 1)
@@ -146,89 +87,59 @@ func cmdCreate(ctx context.Context, cp *controlplane.ControlPlane, args []string
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	d, err := cp.CreateDatabase(ctx, pos[0])
+	d, err := client.CreateDatabase(ctx, pos[0])
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "created %s (tenant %s), branch %s at %s\n", pos[0], d.Tenant, controlplane.DefaultBranch, d.Branches[controlplane.DefaultBranch].Lsn)
+	fmt.Fprintf(out, "created %s (tenant %s), branch %s at %s\n", d.Name, d.Tenant, d.Branches[0].Name, d.Branches[0].Lsn)
 	return nil
 }
 
-func cmdBranch(ctx context.Context, cp *controlplane.ControlPlane, args []string, out io.Writer) error {
+func cmdBranch(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("branch", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	from := fs.String("from", controlplane.DefaultBranch, "parent branch")
+	from := fs.String("from", defaultBranch, "parent branch")
 	at := fs.String("at", "", "branch point LSN, default: parent's latest")
 	pos, err := positional(fs, args, 2)
 	if err != nil {
 		return err
 	}
-	point, err := optionalLsn(*at)
-	if err != nil {
+	if err := checkLsn(*at); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	b, err := cp.Branch(ctx, pos[0], pos[1], *from, point)
+	b, err := client.CreateBranch(ctx, pos[0], httpapi.CreateBranchRequest{Name: pos[1], From: *from, At: *at})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "created branch %s from %s at %s\n", pos[1], *from, b.Lsn)
+	fmt.Fprintf(out, "created branch %s from %s at %s\n", b.Name, b.Parent, b.Lsn)
 	return nil
 }
 
-func cmdShell(cp *controlplane.ControlPlane, args []string, in io.Reader, out io.Writer) error {
-	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	branch := fs.String("branch", controlplane.DefaultBranch, "branch")
-	at := fs.String("at", "", "read-only at this LSN")
-	pos, err := positional(fs, args, 1)
-	if err != nil {
-		return err
-	}
-	point, err := optionalLsn(*at)
-	if err != nil {
-		return err
-	}
-	var s *controlplane.Session
-	if point != 0 {
-		s, err = cp.OpenReader(pos[0], *branch, point)
-	} else {
-		s, err = cp.OpenWriter(pos[0], *branch)
-	}
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	interactive := isTerminal(in)
-	if interactive {
-		mode := "read-write"
-		if s.ReadOnly {
-			mode = "read-only"
-		}
-		fmt.Fprintf(out, "%s/%s %s at %s, end statements with ; (.help for commands)\n", pos[0], *branch, mode, s.Lsn())
-	}
-	return shell(in, out, s.DB, s.Lsn, interactive)
-}
-
-func cmdList(cp *controlplane.ControlPlane, args []string, out io.Writer) error {
+func cmdList(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	if _, err := positional(fs, args, 0); err != nil {
 		return err
 	}
-	cfg := cp.Config()
-	for _, name := range cfg.DatabaseNames() {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	dbs, err := client.Databases(ctx)
+	if err != nil {
+		return err
+	}
+	for _, d := range dbs {
 		var branches []string
-		for b := range cfg.Databases[name].Branches {
-			branches = append(branches, b)
+		for _, b := range d.Branches {
+			branches = append(branches, b.Name)
 		}
-		fmt.Fprintf(out, "%s\t%s\n", name, strings.Join(sorted(branches), ", "))
+		fmt.Fprintf(out, "%s\t%s\n", d.Name, strings.Join(branches, ", "))
 	}
 	return nil
 }
 
-func cmdShow(ctx context.Context, cp *controlplane.ControlPlane, args []string, out io.Writer) error {
+func cmdShow(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	pos, err := positional(fs, args, 1)
@@ -237,22 +148,57 @@ func cmdShow(ctx context.Context, cp *controlplane.ControlPlane, args []string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	sts, err := cp.Status(ctx, pos[0])
+	sts, err := client.Status(ctx, pos[0])
 	if err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "BRANCH\tPARENT\tFROM\tLAST RECORD\tON DISK\tIN S3\tCOMMITTED\tSAFEKEEPERS")
 	for _, st := range sts {
-		parent := st.Parent
-		if parent == "" {
-			parent = "-"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", st.Name, parent, st.BranchLsn,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", st.Name, dash(st.Parent), st.BranchLsn,
 			dash(st.LastRecordLsn), dash(st.DiskConsistentLsn), dash(st.RemoteConsistentLsn), dash(st.CommitLsn),
-			st.SafekeepersUp, len(cp.Config().Safekeepers))
+			st.SafekeepersUp, st.Safekeepers)
 	}
 	return tw.Flush()
+}
+
+func cmdURL(client *httpapi.Client, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("url", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	branch := fs.String("branch", defaultBranch, "branch")
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, client.BranchURL(pos[0], *branch))
+	return nil
+}
+
+func cmdShell(ctx context.Context, client *httpapi.Client, args []string, in io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	branch := fs.String("branch", defaultBranch, "branch")
+	at := fs.String("at", "", "read-only at this LSN")
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	if err := checkLsn(*at); err != nil {
+		return err
+	}
+	s, err := openSession(ctx, client, pos[0], *branch, *at)
+	if err != nil {
+		return err
+	}
+	interactive := isTerminal(in)
+	if interactive {
+		mode := "read-write"
+		if *at != "" {
+			mode = "read-only"
+		}
+		fmt.Fprintf(out, "%s/%s %s at %s, end statements with ; (.help for commands)\n", pos[0], *branch, mode, s.lsn)
+	}
+	return shell(ctx, in, out, s, interactive)
 }
 
 func positional(fs *flag.FlagSet, args []string, n int) ([]string, error) {
@@ -273,23 +219,14 @@ func positional(fs *flag.FlagSet, args []string, n int) ([]string, error) {
 	return pos, nil
 }
 
-func parseService(v string) (controlplane.Service, error) {
-	addr, httpURL, ok := strings.Cut(v, "=")
-	if !ok || addr == "" || httpURL == "" {
-		return controlplane.Service{}, fmt.Errorf("want addr=http, got %q", v)
-	}
-	return controlplane.Service{Addr: addr, HTTP: strings.TrimSuffix(httpURL, "/")}, nil
-}
-
-func optionalLsn(s string) (lsn.Lsn, error) {
+func checkLsn(s string) error {
 	if s == "" {
-		return 0, nil
+		return nil
 	}
-	l, err := lsn.Parse(s)
-	if err != nil {
-		return 0, fmt.Errorf("%w: -at: %w", errUsage, err)
+	if _, err := lsn.Parse(s); err != nil {
+		return fmt.Errorf("%w: -at: %w", errUsage, err)
 	}
-	return l, nil
+	return nil
 }
 
 func envOr(key, def string) string {

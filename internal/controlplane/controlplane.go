@@ -9,7 +9,9 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
@@ -25,34 +27,65 @@ var (
 )
 
 type ControlPlane struct {
-	path string
-	cfg  *Config
+	dir  string
+	cfg  Config
 	http *http.Client
+
+	mu    sync.Mutex
+	state *state
 }
 
-func Load(path string) (*ControlPlane, error) {
-	cfg, err := load(path)
+func Open(dir string, cfg Config) (*ControlPlane, error) {
+	if cfg.SegmentSize == 0 {
+		cfg.SegmentSize = DefaultSegmentSize
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	st, err := loadState(filepath.Join(dir, StateFileName))
 	if err != nil {
 		return nil, err
 	}
-	return &ControlPlane{path: path, cfg: cfg, http: &http.Client{Timeout: time.Minute}}, nil
+	return &ControlPlane{dir: dir, cfg: cfg, http: &http.Client{Timeout: time.Minute}, state: st}, nil
 }
 
-func (c *ControlPlane) Config() Config { return *c.cfg }
+func (c *ControlPlane) Config() Config { return c.cfg }
+
+func (c *ControlPlane) Databases() map[string]Database {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state.clone()
+}
+
+func (c *ControlPlane) save() error {
+	return saveState(filepath.Join(c.dir, StateFileName), c.state)
+}
+
+func (c *ControlPlane) lookup(db, branch string) (ids.TenantID, ids.TimelineID, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tenant, tl, _, err := c.state.resolve(db, branch)
+	return tenant, tl, err
+}
 
 func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Database, error) {
-	d, existed := c.cfg.Databases[name]
+	if err := validName(name); err != nil {
+		return Database{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, existed := c.state.Databases[name]
 	if !existed {
 		d = Database{
 			Tenant:   ids.NewTenantID().String(),
 			Branches: map[string]Branch{DefaultBranch: {Timeline: ids.NewTimelineID().String(), Lsn: StartLsn.String()}},
 		}
-		c.cfg.Databases[name] = d
-		if err := save(c.path, c.cfg); err != nil {
+		c.state.Databases[name] = d
+		if err := c.save(); err != nil {
 			return Database{}, err
 		}
 	}
-	tenant, tl, _, err := c.cfg.resolve(name, DefaultBranch)
+	tenant, tl, _, err := c.state.resolve(name, DefaultBranch)
 	if err != nil {
 		return Database{}, err
 	}
@@ -78,11 +111,16 @@ func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Databas
 }
 
 func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn.Lsn) (Branch, error) {
-	tenant, parent, _, err := c.cfg.resolve(db, from)
+	if err := validName(name); err != nil {
+		return Branch{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tenant, parent, _, err := c.state.resolve(db, from)
 	if err != nil {
 		return Branch{}, err
 	}
-	b, existed := c.cfg.Databases[db].Branches[name]
+	b, existed := c.state.Databases[db].Branches[name]
 	if existed && b.Parent != from {
 		return Branch{}, fmt.Errorf("%w: branch %s/%s comes from %q", ErrExists, db, name, b.Parent)
 	}
@@ -98,12 +136,12 @@ func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn
 			return Branch{}, fmt.Errorf("%w: %s", ErrUnaligned, at)
 		}
 		b = Branch{Timeline: ids.NewTimelineID().String(), Parent: from, Lsn: at.String()}
-		c.cfg.Databases[db].Branches[name] = b
-		if err := save(c.path, c.cfg); err != nil {
+		c.state.Databases[db].Branches[name] = b
+		if err := c.save(); err != nil {
 			return Branch{}, err
 		}
 	}
-	_, tl, _, err := c.cfg.resolve(db, name)
+	_, tl, _, err := c.state.resolve(db, name)
 	if err != nil {
 		return Branch{}, err
 	}
@@ -143,17 +181,31 @@ type BranchStatus struct {
 }
 
 func (c *ControlPlane) Status(ctx context.Context, db string) ([]BranchStatus, error) {
-	d, ok := c.cfg.Databases[db]
+	type target struct {
+		tenant ids.TenantID
+		tl     ids.TimelineID
+		st     BranchStatus
+	}
+	var targets []target
+	c.mu.Lock()
+	d, ok := c.state.Databases[db]
 	if !ok {
+		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrNoDatabase, db)
 	}
-	var out []BranchStatus
 	for _, name := range slices.Sorted(maps.Keys(d.Branches)) {
-		tenant, tl, b, err := c.cfg.resolve(db, name)
+		tenant, tl, b, err := c.state.resolve(db, name)
 		if err != nil {
+			c.mu.Unlock()
 			return nil, err
 		}
-		st := BranchStatus{Name: name, Parent: b.Parent, Timeline: b.Timeline, BranchLsn: b.Lsn}
+		targets = append(targets, target{tenant, tl, BranchStatus{Name: name, Parent: b.Parent, Timeline: b.Timeline, BranchLsn: b.Lsn}})
+	}
+	c.mu.Unlock()
+
+	var out []BranchStatus
+	for _, tg := range targets {
+		tenant, tl, st := tg.tenant, tg.tl, tg.st
 		if info, err := c.timelineInfo(ctx, tenant, tl); err != nil {
 			st.Err = err
 		} else {

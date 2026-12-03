@@ -4,115 +4,40 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/lsn"
-	pshttp "github.com/Fadil-Tao/naon/internal/pageserver/httpapi"
-	"github.com/Fadil-Tao/naon/internal/pageserver/pageservice"
-	"github.com/Fadil-Tao/naon/internal/pageserver/tenantmanager"
-	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
-	"github.com/Fadil-Tao/naon/internal/pageserver/waldecode"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walreceiver"
-	"github.com/Fadil-Tao/naon/internal/pageserver/walredo"
 	skhttp "github.com/Fadil-Tao/naon/internal/safekeeper/httpapi"
-	"github.com/Fadil-Tao/naon/internal/safekeeper/server"
 )
 
-type safekeeperNode struct {
-	srv  *server.Server
-	api  *httptest.Server
-	addr string
-	down atomic.Bool
-}
-
-func (n *safekeeperNode) stop() {
-	n.api.Close()
-	n.srv.Close()
-}
-
 type cluster struct {
+	*cptest.Cluster
 	cfg Config
-	sks []*safekeeperNode
-}
-
-func listen(t *testing.T) net.Listener {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ln
 }
 
 func newCluster(t *testing.T) *cluster {
 	t.Helper()
-	c := &cluster{cfg: Config{SegmentSize: DefaultSegmentSize}}
-	var receivers []walreceiver.Safekeeper
-	for range 3 {
-		n := &safekeeperNode{srv: server.New(t.TempDir(), 50*time.Millisecond)}
-		ln := listen(t)
-		n.addr = ln.Addr().String()
-		go n.srv.Serve(ln)
-		handler := skhttp.Handler(n.srv)
-		n.api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if n.down.Load() {
-				http.Error(w, `{"msg":"down"}`, http.StatusServiceUnavailable)
-				return
-			}
-			handler.ServeHTTP(w, r)
-		}))
-		t.Cleanup(n.stop)
-		c.sks = append(c.sks, n)
-		c.cfg.Safekeepers = append(c.cfg.Safekeepers, Service{Addr: n.addr, HTTP: n.api.URL})
-		receivers = append(receivers, walreceiver.Safekeeper{Addr: n.addr, HTTP: n.api.URL})
+	c := &cluster{Cluster: cptest.New(t), cfg: Config{SegmentSize: DefaultSegmentSize}}
+	c.cfg.Pageserver = Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}
+	for _, sk := range c.Safekeepers {
+		c.cfg.Safekeepers = append(c.cfg.Safekeepers, Service{Addr: sk.Addr, HTTP: sk.HTTP})
 	}
-
-	rc := walreceiver.DefaultConfig(receivers)
-	rc.Backoff = 20 * time.Millisecond
-	manager, err := tenantmanager.Open(context.Background(), t.TempDir(), tenantmanager.Config{
-		Timeline:     timeline.DefaultConfig(),
-		Dependencies: timeline.Dependencies{Redo: walredo.Patch{}, KeySpace: waldecode.SQLiteKeySpace},
-		Receiver:     rc,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pages := pageservice.New(func(tenant ids.TenantID, tl ids.TimelineID) (pageservice.Reader, bool) {
-		found, ok := manager.Timeline(tenant, tl)
-		if !ok {
-			return nil, false
-		}
-		return found, true
-	}, 30*time.Second)
-	ln := listen(t)
-	go pages.Serve(ln)
-	api := httptest.NewServer(pshttp.Handler(manager))
-	t.Cleanup(func() {
-		pages.Close()
-		manager.Shutdown(context.Background())
-		api.Close()
-	})
-	c.cfg.Pageserver = Service{Addr: ln.Addr().String(), HTTP: api.URL}
 	return c
 }
 
 func (c *cluster) controlPlane(t *testing.T) *ControlPlane {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "naon.toml")
-	if err := Init(path, c.cfg); err != nil {
-		t.Fatal(err)
-	}
-	cp, err := Load(path)
+	cp, err := Open(t.TempDir(), c.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +157,7 @@ func TestCreateWriteBranchTimeTravel(t *testing.T) {
 			t.Fatalf("status %s = %+v", st.Name, st)
 		}
 	}
-	if got := cp.Config().DatabaseNames(); !slices.Equal(got, []string{"shop"}) {
+	if got := slices.Collect(maps.Keys(cp.Databases())); !slices.Equal(got, []string{"shop"}) {
 		t.Fatalf("databases = %v", got)
 	}
 }
@@ -241,20 +166,20 @@ func TestCreateResumesAfterFailure(t *testing.T) {
 	c := newCluster(t)
 	cp := c.controlPlane(t)
 	ctx := context.Background()
-	c.sks[1].down.Store(true)
+	c.Safekeepers[1].Down.Store(true)
 	if _, err := cp.CreateDatabase(ctx, "shop"); !errors.Is(err, ErrService) {
 		t.Fatalf("create with a safekeeper down: %v, want ErrService", err)
 	}
-	saved := cp.Config().Databases["shop"]
+	saved := cp.Databases()["shop"]
 
-	reloaded, err := Load(cp.path)
+	reloaded, err := Open(cp.dir, cp.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Config().Databases["shop"].Tenant != saved.Tenant {
+	if reloaded.Databases()["shop"].Tenant != saved.Tenant {
 		t.Fatal("ids were not saved before the failing calls")
 	}
-	c.sks[1].down.Store(false)
+	c.Safekeepers[1].Down.Store(false)
 	d, err := reloaded.CreateDatabase(ctx, "shop")
 	if err != nil {
 		t.Fatalf("resume: %v", err)
@@ -308,11 +233,11 @@ func TestBranchRules(t *testing.T) {
 	if _, err := cp.Branch(ctx, "shop", "empty", "child", 0); !errors.Is(err, ErrExists) || !strings.Contains(err.Error(), `comes from "main"`) {
 		t.Fatalf("existing branch, other parent: %v, want ErrExists naming main", err)
 	}
-	reloaded, err := Load(cp.path)
+	reloaded, err := Open(cp.dir, cp.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reloaded.Config().Databases["shop"].Branches["child"]; got.Parent != "empty" || got.Lsn != StartLsn.String() {
+	if got := reloaded.Databases()["shop"].Branches["child"]; got.Parent != "empty" || got.Lsn != StartLsn.String() {
 		t.Fatalf("saved child branch = %+v", got)
 	}
 	e := writer(t, cp, "shop", "empty")
@@ -345,7 +270,7 @@ func TestOneSafekeeperDown(t *testing.T) {
 	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
-	c.sks[0].stop()
+	c.Safekeepers[0].Stop()
 	s := writer(t, cp, "shop", "main")
 	exec(t, s, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	sts, err := cp.Status(ctx, "shop")
@@ -368,7 +293,7 @@ func TestCommitLsnTakesMax(t *testing.T) {
 		t.Cleanup(api.Close)
 		cfg.Safekeepers = append(cfg.Safekeepers, Service{Addr: "x", HTTP: api.URL})
 	}
-	cp := &ControlPlane{cfg: &cfg, http: http.DefaultClient}
+	cp := &ControlPlane{cfg: cfg, http: http.DefaultClient}
 	got, up := cp.commitLsn(context.Background(), ids.NewTenantID(), ids.NewTimelineID())
 	if got != 0x400 || up != 3 {
 		t.Fatalf("commitLsn = %s from %d, want 0/400 from 3", got, up)
@@ -377,7 +302,7 @@ func TestCommitLsnTakesMax(t *testing.T) {
 
 func TestStatusOfUnknownTimeline(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
-	cp.cfg.Databases["ghost"] = Database{
+	cp.state.Databases["ghost"] = Database{
 		Tenant:   ids.NewTenantID().String(),
 		Branches: map[string]Branch{DefaultBranch: {Timeline: ids.NewTimelineID().String(), Lsn: StartLsn.String()}},
 	}
@@ -424,33 +349,23 @@ func TestReaderUsesOneConnection(t *testing.T) {
 
 func TestConfig(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "sub", "naon.toml")
 	good := Config{Pageserver: Service{Addr: "a", HTTP: "h"}, Safekeepers: []Service{{Addr: "a", HTTP: "h"}}}
-	if _, err := Load(path); !errors.Is(err, ErrNoConfig) {
-		t.Fatalf("load missing: %v", err)
-	}
 	for name, cfg := range map[string]Config{
 		"no pageserver":   {Safekeepers: good.Safekeepers},
 		"pageserver addr": {Pageserver: Service{HTTP: "h"}, Safekeepers: good.Safekeepers},
 		"no safekeepers":  {Pageserver: good.Pageserver},
 		"safekeeper http": {Pageserver: good.Pageserver, Safekeepers: []Service{{Addr: "a"}}},
 	} {
-		if err := Init(path, cfg); !errors.Is(err, ErrBadConfig) {
+		if _, err := Open(dir, cfg); !errors.Is(err, ErrBadConfig) {
 			t.Fatalf("%s: %v, want ErrBadConfig", name, err)
 		}
 	}
-	if err := Init(path, good); err != nil {
-		t.Fatal(err)
-	}
-	if err := Init(path, good); !errors.Is(err, ErrConfigExists) {
-		t.Fatalf("init twice: %v", err)
-	}
-	cp, err := Load(path)
+	cp, err := Open(dir, good)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cp.Config().SegmentSize != DefaultSegmentSize {
-		t.Fatalf("segment size = %d", cp.Config().SegmentSize)
+	if cp.Config().SegmentSize != DefaultSegmentSize || len(cp.Databases()) != 0 {
+		t.Fatalf("fresh control plane = %+v, %v", cp.Config(), cp.Databases())
 	}
 	if _, err := cp.OpenWriter("nope", "main"); !errors.Is(err, ErrNoDatabase) {
 		t.Fatalf("writer on unknown db: %v", err)
@@ -458,31 +373,81 @@ func TestConfig(t *testing.T) {
 	if _, err := cp.Status(context.Background(), "nope"); !errors.Is(err, ErrNoDatabase) {
 		t.Fatalf("status on unknown db: %v", err)
 	}
-	valid, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"", "a/b", "a b", "../x", strings.Repeat("x", 64)} {
+		if _, err := cp.CreateDatabase(context.Background(), name); !errors.Is(err, ErrBadName) {
+			t.Fatalf("create %q: %v, want ErrBadName", name, err)
+		}
+		if _, err := cp.Branch(context.Background(), "shop", name, "main", 0); !errors.Is(err, ErrBadName) {
+			t.Fatalf("branch %q: %v, want ErrBadName", name, err)
+		}
 	}
-	two := string(valid) + "\n[databases.b]\ntenant = \"x\"\n[databases.a]\ntenant = \"y\"\n"
+
+	path := filepath.Join(dir, StateFileName)
+	two := "[databases.b]\ntenant = \"x\"\n[databases.a]\ntenant = \"y\"\n"
 	if err := os.WriteFile(path, []byte(two), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cp, err = Load(path)
+	cp, err = Open(dir, good)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cp.Config().DatabaseNames(); !slices.Equal(got, []string{"a", "b"}) {
-		t.Fatalf("names = %v, want sorted [a b]", got)
+	if got := slices.Sorted(maps.Keys(cp.Databases())); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("names = %v, want [a b]", got)
 	}
 	for name, body := range map[string]string{
-		"unknown key":          string(valid) + "bogus = 1\n",
-		"invalid after load":   "segment_size = 1\n",
-		"pageserver http only": strings.Replace(string(valid), "[pageserver]\n  addr = \"a\"", "[pageserver]\n  addr = \"\"", 1),
+		"unknown key": "bogus = 1\n",
+		"not toml":    "[databases\n",
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Load(path); !errors.Is(err, ErrBadConfig) {
+		if _, err := Open(dir, good); !errors.Is(err, ErrBadConfig) {
 			t.Fatalf("%s: %v, want ErrBadConfig", name, err)
 		}
+	}
+}
+
+func TestComputesReopenBrokenWriter(t *testing.T) {
+	cp := newCluster(t).controlPlane(t)
+	if _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
+		t.Fatal(err)
+	}
+	computes := NewComputes(cp)
+	t.Cleanup(func() { computes.Close() })
+	first, err := computes.Writer("shop", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, first, "CREATE TABLE t(x)")
+	if again, err := computes.Writer("shop", "main"); err != nil || again != first {
+		t.Fatalf("second Writer = %p, %v; want the open session %p", again, err, first)
+	}
+
+	usurper := writer(t, cp, "shop", "main")
+	exec(t, usurper, "INSERT INTO t VALUES (1)")
+	usurper.Close()
+	if _, err := first.DB.Exec("INSERT INTO t VALUES (2)"); err == nil {
+		t.Fatal("fenced writer committed")
+	}
+	if first.Err() == nil {
+		t.Fatal("fenced writer not marked broken")
+	}
+
+	second, err := computes.Writer("shop", "main")
+	if err != nil || second == first {
+		t.Fatalf("Writer after break = %p, %v; want a new session", second, err)
+	}
+	exec(t, second, "INSERT INTO t VALUES (3)")
+	if got := ints(t, second, "SELECT x FROM t ORDER BY x"); !slices.Equal(got, []int{1, 3}) {
+		t.Fatalf("rows = %v, want [1 3]", got)
+	}
+	if _, err := computes.Writer("shop", "dev"); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("unknown branch: %v", err)
+	}
+	if err := computes.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := computes.Writer("shop", "main"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Writer after Close: %v, want ErrClosed", err)
 	}
 }

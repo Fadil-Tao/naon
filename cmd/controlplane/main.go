@@ -1,0 +1,56 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/Fadil-Tao/naon/internal/controlplane"
+	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
+)
+
+func main() {
+	workdir := flag.String("D", "", "working directory, holds controlplane.toml and state.toml")
+	flag.Parse()
+	if *workdir == "" {
+		log.Fatal("controlplane: -D is required")
+	}
+	cfg, err := loadConfig(filepath.Join(*workdir, configFileName))
+	if err != nil {
+		log.Fatal(err)
+	}
+	cp, err := controlplane.Open(*workdir, cfg.controlPlane())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ln, err := net.Listen("tcp", cfg.ListenHTTPAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	computes := controlplane.NewComputes(cp)
+	api := &http.Server{Handler: httpapi.Handler(cp, computes)}
+	errc := make(chan error, 1)
+	go func() { errc <- api.Serve(ln) }()
+	log.Printf("controlplane: http on %s, workdir %s, pageserver %s, %d safekeepers", ln.Addr(), *workdir, cfg.Pageserver.Addr, len(cfg.Safekeepers))
+
+	select {
+	case <-ctx.Done():
+	case err = <-errc:
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := errors.Join(err, api.Shutdown(shutdown), computes.Close()); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

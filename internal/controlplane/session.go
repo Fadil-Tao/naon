@@ -27,10 +27,18 @@ type Session struct {
 	DB       *sql.DB
 	ReadOnly bool
 	lsn      func() lsn.Lsn
+	err      func() error
 	closers  []func() error
 }
 
 func (s *Session) Lsn() lsn.Lsn { return s.lsn() }
+
+func (s *Session) Err() error {
+	if s.err == nil {
+		return nil
+	}
+	return s.err()
+}
 
 func (s *Session) Close() error {
 	var errs []error
@@ -41,7 +49,7 @@ func (s *Session) Close() error {
 }
 
 func (c *ControlPlane) OpenWriter(db, branch string) (*Session, error) {
-	tenant, tl, _, err := c.cfg.resolve(db, branch)
+	tenant, tl, err := c.lookup(db, branch)
 	if err != nil {
 		return nil, err
 	}
@@ -66,12 +74,12 @@ func (c *ControlPlane) OpenWriter(db, branch string) (*Session, error) {
 		return nil, err
 	}
 	s.closers = append(s.closers, d.Close)
-	s.DB, s.lsn = d.DB, d.CommitLsn
+	s.DB, s.lsn, s.err = d.DB, d.CommitLsn, d.Err
 	return s, nil
 }
 
 func (c *ControlPlane) OpenReader(db, branch string, at lsn.Lsn) (*Session, error) {
-	tenant, tl, _, err := c.cfg.resolve(db, branch)
+	tenant, tl, err := c.lookup(db, branch)
 	if err != nil {
 		return nil, err
 	}

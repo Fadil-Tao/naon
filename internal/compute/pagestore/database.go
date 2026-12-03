@@ -53,6 +53,8 @@ func Open(name string, wal WAL, pageserver Pageserver, start lsn.Lsn) (*Database
 
 func (d *Database) CommitLsn() lsn.Lsn { return d.storage.lsn() }
 
+func (d *Database) Err() error { return d.storage.err() }
+
 func (d *Database) Close() error {
 	err := d.DB.Close()
 	unregister(d.name)

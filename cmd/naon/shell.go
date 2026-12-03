@@ -2,21 +2,42 @@ package main
 
 import (
 	"bufio"
-	"database/sql"
+	"context"
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 
-	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 )
 
-const shellHelp = `.lsn    show this session's LSN
+const shellHelp = `.lsn    show the LSN of the last statement
 .help   show this help
 .quit   leave the shell
 `
 
-func shell(in io.Reader, out io.Writer, db *sql.DB, at func() lsn.Lsn, interactive bool) error {
+type session struct {
+	client              *httpapi.Client
+	db, branch, at, lsn string
+}
+
+func openSession(ctx context.Context, client *httpapi.Client, db, branch, at string) (*session, error) {
+	s := &session{client: client, db: db, branch: branch, at: at}
+	if _, err := s.query(ctx, "SELECT 1"); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *session) query(ctx context.Context, stmt string) (httpapi.Result, error) {
+	resp, err := s.client.Query(ctx, s.db, s.branch, s.at, httpapi.Statement{SQL: stmt})
+	if err != nil {
+		return httpapi.Result{}, err
+	}
+	s.lsn = resp.Lsn
+	return resp.Result, nil
+}
+
+func shell(ctx context.Context, in io.Reader, out io.Writer, s *session, interactive bool) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	pending := ""
@@ -37,7 +58,7 @@ func shell(in io.Reader, out io.Writer, db *sql.DB, at func() lsn.Lsn, interacti
 			case ".quit", ".exit":
 				return nil
 			case ".lsn":
-				fmt.Fprintln(out, at())
+				fmt.Fprintln(out, s.lsn)
 			case ".help":
 				fmt.Fprint(out, shellHelp)
 			default:
@@ -48,7 +69,7 @@ func shell(in io.Reader, out io.Writer, db *sql.DB, at func() lsn.Lsn, interacti
 		var stmts []string
 		stmts, pending = splitStatements(pending + line + "\n")
 		for _, stmt := range stmts {
-			if err := execute(out, db, stmt); err != nil {
+			if err := execute(ctx, out, s, stmt); err != nil {
 				if !interactive {
 					return err
 				}
@@ -60,7 +81,7 @@ func shell(in io.Reader, out io.Writer, db *sql.DB, at func() lsn.Lsn, interacti
 		return err
 	}
 	if strings.TrimSpace(pending) != "" {
-		return execute(out, db, strings.TrimSpace(pending))
+		return execute(ctx, out, s, strings.TrimSpace(pending))
 	}
 	return nil
 }
@@ -105,49 +126,31 @@ func splitStatements(s string) ([]string, string) {
 	return stmts, s[start:]
 }
 
-func execute(out io.Writer, db *sql.DB, stmt string) error {
-	rows, err := db.Query(stmt)
+func execute(ctx context.Context, out io.Writer, s *session, stmt string) error {
+	res, err := s.query(ctx, stmt)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return err
+	if len(res.Columns) > 0 {
+		fmt.Fprintln(out, strings.Join(res.Columns, " | "))
 	}
-	if len(cols) > 0 {
-		fmt.Fprintln(out, strings.Join(cols, " | "))
-	}
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	for rows.Next() {
-		if err := rows.Scan(ptrs...); err != nil {
-			return err
-		}
-		fields := make([]string, len(vals))
-		for i, v := range vals {
+	for _, row := range res.Rows {
+		fields := make([]string, len(row))
+		for i, v := range row {
 			fields[i] = format(v)
 		}
 		fmt.Fprintln(out, strings.Join(fields, " | "))
 	}
-	return rows.Err()
+	return nil
 }
 
 func format(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "NULL"
-	case []byte:
+	case httpapi.Blob:
 		return string(x)
 	default:
 		return fmt.Sprint(x)
 	}
-}
-
-func sorted(s []string) []string {
-	slices.Sort(s)
-	return s
 }

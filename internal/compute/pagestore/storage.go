@@ -67,6 +67,12 @@ func (s *storage) lsn() lsn.Lsn {
 	return s.commitLsn
 }
 
+func (s *storage) err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.broken
+}
+
 func (s *storage) readAt(p []byte, off int64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
