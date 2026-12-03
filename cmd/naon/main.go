@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,8 +32,11 @@ const usage = `usage: naon [-host url] <command>
   db show <name>
   db url <name> [-branch main]
   db shell <name> [-branch main] [-at lsn]
+  shell <url> [-at lsn]
 
--host defaults to NAON_HOST, or ` + defaultHost + ` when unset.
+-host defaults to NAON_HOST, or ` + defaultHost + ` when unset. It must be a
+hostname, not an IP: database URLs put the branch and name in front of it,
+like http://preview--shop.localhost:8080.
 `
 
 var errUsage = errors.New("bad usage")
@@ -57,6 +62,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
 	rest := global.Args()
+	if len(rest) >= 1 && rest[0] == "shell" {
+		return cmdShellURL(ctx, rest[1:], in, out)
+	}
 	if len(rest) < 2 || rest[0] != "db" {
 		return errUsage
 	}
@@ -71,9 +79,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "show":
 		return cmdShow(ctx, client, rest[2:], out)
 	case "url":
-		return cmdURL(client, rest[2:], out)
+		return cmdURL(*host, rest[2:], out)
 	case "shell":
-		return cmdShell(ctx, client, rest[2:], in, out)
+		return cmdShell(ctx, *host, rest[2:], in, out)
 	}
 	return errUsage
 }
@@ -162,7 +170,24 @@ func cmdShow(ctx context.Context, client *httpapi.Client, args []string, out io.
 	return tw.Flush()
 }
 
-func cmdURL(client *httpapi.Client, args []string, out io.Writer) error {
+func databaseURL(host, db, branch string) (string, error) {
+	u, err := url.Parse(host)
+	if err != nil || u.Hostname() == "" {
+		return "", fmt.Errorf("%w: bad host %q", errUsage, host)
+	}
+	if net.ParseIP(u.Hostname()) != nil {
+		return "", fmt.Errorf("%w: host %q is an IP; database URLs need a hostname such as localhost or naon.internal", errUsage, host)
+	}
+	label := db
+	if branch != defaultBranch {
+		label = branch + "--" + db
+	}
+	u.Host = label + "." + u.Host
+	u.Path, u.RawQuery = "", ""
+	return u.String(), nil
+}
+
+func cmdURL(host string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("url", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	branch := fs.String("branch", defaultBranch, "branch")
@@ -170,11 +195,15 @@ func cmdURL(client *httpapi.Client, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, client.BranchURL(pos[0], *branch))
+	u, err := databaseURL(host, pos[0], *branch)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, u)
 	return nil
 }
 
-func cmdShell(ctx context.Context, client *httpapi.Client, args []string, in io.Reader, out io.Writer) error {
+func cmdShell(ctx context.Context, host string, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	branch := fs.String("branch", defaultBranch, "branch")
@@ -183,20 +212,40 @@ func cmdShell(ctx context.Context, client *httpapi.Client, args []string, in io.
 	if err != nil {
 		return err
 	}
-	if err := checkLsn(*at); err != nil {
+	u, err := databaseURL(host, pos[0], *branch)
+	if err != nil {
 		return err
 	}
-	s, err := openSession(ctx, client, pos[0], *branch, *at)
+	return startShell(ctx, u, *at, in, out)
+}
+
+func cmdShellURL(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	at := fs.String("at", "", "read-only at this LSN")
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	return startShell(ctx, pos[0], *at, in, out)
+}
+
+func startShell(ctx context.Context, u, at string, in io.Reader, out io.Writer) error {
+	if err := checkLsn(at); err != nil {
+		return err
+	}
+	s, err := openSession(ctx, u, at)
 	if err != nil {
 		return err
 	}
 	interactive := isTerminal(in)
 	if interactive {
+		signal.Reset(os.Interrupt)
 		mode := "read-write"
-		if *at != "" {
+		if at != "" {
 			mode = "read-only"
 		}
-		fmt.Fprintf(out, "%s/%s %s at %s, end statements with ; (.help for commands)\n", pos[0], *branch, mode, s.lsn)
+		fmt.Fprintf(out, "%s %s at %s, end statements with ; (.help for commands)\n", u, mode, s.Lsn())
 	}
 	return shell(ctx, in, out, s, interactive)
 }

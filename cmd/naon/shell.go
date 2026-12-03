@@ -7,45 +7,38 @@ import (
 	"io"
 	"strings"
 
-	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
+	"github.com/Fadil-Tao/naon/internal/controlplane/hrana"
 )
 
 const shellHelp = `.lsn    show the LSN of the last statement
 .help   show this help
-.quit   leave the shell
+.quit   leave the shell (rolls back an open transaction)
 `
 
-type session struct {
-	client              *httpapi.Client
-	db, branch, at, lsn string
-}
-
-func openSession(ctx context.Context, client *httpapi.Client, db, branch, at string) (*session, error) {
-	s := &session{client: client, db: db, branch: branch, at: at}
-	if _, err := s.query(ctx, "SELECT 1"); err != nil {
+func openSession(ctx context.Context, url, at string) (*hrana.Client, error) {
+	c, err := hrana.NewClient(url, at)
+	if err != nil {
 		return nil, err
 	}
-	return s, nil
-}
-
-func (s *session) query(ctx context.Context, stmt string) (httpapi.Result, error) {
-	resp, err := s.client.Query(ctx, s.db, s.branch, s.at, httpapi.Statement{SQL: stmt})
-	if err != nil {
-		return httpapi.Result{}, err
+	if _, err := c.Execute(ctx, "SELECT 1"); err != nil {
+		return nil, err
 	}
-	s.lsn = resp.Lsn
-	return resp.Result, nil
+	return c, nil
 }
 
-func shell(ctx context.Context, in io.Reader, out io.Writer, s *session, interactive bool) error {
+func shell(ctx context.Context, in io.Reader, out io.Writer, s *hrana.Client, interactive bool) error {
+	defer s.Close(context.WithoutCancel(ctx))
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	pending := ""
 	for {
 		if interactive {
-			if pending == "" {
+			switch {
+			case pending == "" && s.InTx():
+				fmt.Fprint(out, "naon*> ")
+			case pending == "":
 				fmt.Fprint(out, "naon> ")
-			} else {
+			default:
 				fmt.Fprint(out, "  ...> ")
 			}
 		}
@@ -58,7 +51,7 @@ func shell(ctx context.Context, in io.Reader, out io.Writer, s *session, interac
 			case ".quit", ".exit":
 				return nil
 			case ".lsn":
-				fmt.Fprintln(out, s.lsn)
+				fmt.Fprintln(out, s.Lsn())
 			case ".help":
 				fmt.Fprint(out, shellHelp)
 			default:
@@ -126,18 +119,28 @@ func splitStatements(s string) ([]string, string) {
 	return stmts, s[start:]
 }
 
-func execute(ctx context.Context, out io.Writer, s *session, stmt string) error {
-	res, err := s.query(ctx, stmt)
+func execute(ctx context.Context, out io.Writer, s *hrana.Client, stmt string) error {
+	res, err := s.Execute(ctx, stmt)
 	if err != nil {
 		return err
 	}
-	if len(res.Columns) > 0 {
-		fmt.Fprintln(out, strings.Join(res.Columns, " | "))
+	if len(res.Cols) > 0 {
+		names := make([]string, len(res.Cols))
+		for i, c := range res.Cols {
+			if c.Name != nil {
+				names[i] = *c.Name
+			}
+		}
+		fmt.Fprintln(out, strings.Join(names, " | "))
 	}
 	for _, row := range res.Rows {
 		fields := make([]string, len(row))
 		for i, v := range row {
-			fields[i] = format(v)
+			x, err := v.Go()
+			if err != nil {
+				return err
+			}
+			fields[i] = format(x)
 		}
 		fmt.Fprintln(out, strings.Join(fields, " | "))
 	}
@@ -148,7 +151,7 @@ func format(v any) string {
 	switch x := v.(type) {
 	case nil:
 		return "NULL"
-	case httpapi.Blob:
+	case []byte:
 		return string(x)
 	default:
 		return fmt.Sprint(x)

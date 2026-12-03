@@ -84,6 +84,7 @@ configs:
   controlplane-toml:
     content: |
       listen_http_addr = "0.0.0.0:8080"
+      hrana_domains = ["localhost", "naon.internal"]
       pageserver = { addr = "pageserver:64000", http = "http://pageserver:9898" }
       safekeepers = [
         { addr = "sk1:5454", http = "http://sk1:7676" },

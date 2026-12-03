@@ -1,0 +1,421 @@
+package hrana
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Fadil-Tao/naon/internal/controlplane"
+	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
+	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
+)
+
+type fixture struct {
+	url    string
+	server *Server
+}
+
+func newFixture(t *testing.T, cfg Config) *fixture {
+	t.Helper()
+	c := cptest.New(t)
+	ccfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}}
+	for _, sk := range c.Safekeepers {
+		ccfg.Safekeepers = append(ccfg.Safekeepers, controlplane.Service{Addr: sk.Addr, HTTP: sk.HTTP})
+	}
+	cp, err := controlplane.Open(t.TempDir(), ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.CreateDatabase(context.Background(), "demo"); err != nil {
+		t.Fatal(err)
+	}
+	computes := controlplane.NewComputes(cp)
+	s := New(cp, computes, cfg)
+	srv := httptest.NewServer(s.Wrap(httpapi.Handler(cp, computes)))
+	t.Cleanup(func() {
+		srv.Close()
+		s.Close()
+		computes.Close()
+	})
+	return &fixture{url: srv.URL, server: s}
+}
+
+type result struct {
+	Type     string `json:"type"`
+	Response struct {
+		Type         string          `json:"type"`
+		Result       json.RawMessage `json:"result"`
+		IsAutocommit *bool           `json:"is_autocommit"`
+	} `json:"response"`
+	Error *Error `json:"error"`
+}
+
+type reply struct {
+	Status  int
+	Lsn     string
+	Baton   *string  `json:"baton"`
+	Results []result `json:"results"`
+	Message string   `json:"message"`
+	Code    string   `json:"code"`
+}
+
+func (f *fixture) send(t *testing.T, host string, baton *string, header map[string]string, reqs ...StreamRequest) reply {
+	t.Helper()
+	body, err := json.Marshal(PipelineRequest{Baton: baton, Requests: reqs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, f.url+"/v2/pipeline", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var r reply
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		t.Fatalf("decode reply (status %d): %v", resp.StatusCode, err)
+	}
+	r.Status, r.Lsn = resp.StatusCode, resp.Header.Get(LsnHeader)
+	return r
+}
+
+func str(s string) *string { return &s }
+
+func exec(sql string, args ...Value) StreamRequest {
+	return StreamRequest{Type: "execute", Stmt: &Stmt{SQL: str(sql), Args: args}}
+}
+
+func closeReq() StreamRequest { return StreamRequest{Type: "close"} }
+
+func stmtResult(t *testing.T, r result) StmtResult {
+	t.Helper()
+	if r.Type != "ok" {
+		t.Fatalf("result = %+v, want ok", r.Error)
+	}
+	var sr StmtResult
+	if err := json.Unmarshal(r.Response.Result, &sr); err != nil {
+		t.Fatal(err)
+	}
+	return sr
+}
+
+func goValues(t *testing.T, row []Value) []any {
+	t.Helper()
+	out := make([]any, len(row))
+	for i, v := range row {
+		x, err := v.Go()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[i] = x
+	}
+	return out
+}
+
+func (f *fixture) count(t *testing.T, host string) int64 {
+	t.Helper()
+	r := f.send(t, host, nil, nil, exec("SELECT count(*) FROM t"), closeReq())
+	n, _ := stmtResult(t, r.Results[0]).Rows[0][0].Go()
+	return n.(int64)
+}
+
+func TestRoute(t *testing.T) {
+	domains := []string{"localhost", "naon.internal"}
+	cases := []struct {
+		host, db, branch string
+		ok               bool
+	}{
+		{"demo.localhost:8080", "demo", "main", true},
+		{"preview--demo.localhost", "demo", "preview", true},
+		{"Preview--Demo.NAON.internal.", "demo", "preview", true},
+		{"my-app--my-db.naon.internal:80", "my-db", "my-app", true},
+		{"localhost:8080", "", "", false},
+		{"naon.internal", "", "", false},
+		{"a.b.localhost", "", "", false},
+		{"--demo.localhost", "", "", false},
+		{"demo.example.com", "", "", false},
+		{"10.0.0.5:8080", "", "", false},
+	}
+	for _, c := range cases {
+		db, branch, ok := Route(c.host, domains)
+		if db != c.db || branch != c.branch || ok != c.ok {
+			t.Errorf("Route(%q) = %q, %q, %v; want %q, %q, %v", c.host, db, branch, ok, c.db, c.branch, c.ok)
+		}
+	}
+}
+
+func TestExecuteValues(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	r := f.send(t, "demo.localhost", nil, nil,
+		exec("CREATE TABLE t(i INTEGER, f REAL, s TEXT, b BLOB, n)"),
+		exec("INSERT INTO t VALUES (?, ?, ?, ?, ?)", Integer(1<<62+1), Float(1.5), Text("it's"), Blob([]byte("hi")), Null()),
+		StreamRequest{Type: "execute", Stmt: &Stmt{SQL: str("INSERT INTO t(i, s) VALUES (:i, @s)"),
+			NamedArgs: []NamedArg{{Name: "i", Value: Integer(2)}, {Name: "@s", Value: Text("two")}}}},
+		exec("SELECT i, f, s, b, n FROM t ORDER BY i DESC"),
+		StreamRequest{Type: "execute", Stmt: &Stmt{SQL: str("SELECT 1"), WantRows: new(bool)}},
+		closeReq(),
+	)
+	if r.Status != http.StatusOK || r.Baton != nil || len(r.Results) != 6 || r.Lsn == "" {
+		t.Fatalf("reply = %+v", r)
+	}
+	if res := stmtResult(t, r.Results[1]); res.AffectedRowCount != 1 || res.LastInsertRowid == nil || *res.LastInsertRowid != "1" {
+		t.Fatalf("insert = %+v", res)
+	}
+	if res := stmtResult(t, r.Results[2]); res.LastInsertRowid == nil || *res.LastInsertRowid != "2" {
+		t.Fatalf("named insert = %+v", res)
+	}
+	sel := stmtResult(t, r.Results[3])
+	if sel.AffectedRowCount != 0 || sel.LastInsertRowid != nil || len(sel.Rows) != 2 {
+		t.Fatalf("select = %+v", sel)
+	}
+	wantTypes := []string{"INTEGER", "REAL", "TEXT", "BLOB", ""}
+	for i, c := range sel.Cols {
+		got := ""
+		if c.Decltype != nil {
+			got = *c.Decltype
+		}
+		if got != wantTypes[i] {
+			t.Fatalf("col %d decltype = %q, want %q", i, got, wantTypes[i])
+		}
+	}
+	row := goValues(t, sel.Rows[0])
+	if row[0] != int64(1<<62+1) || row[1] != 1.5 || row[2] != "it's" || string(row[3].([]byte)) != "hi" || row[4] != nil {
+		t.Fatalf("row = %#v", row)
+	}
+	if sel.Rows[0][0].Type != "integer" || string(sel.Rows[0][0].Value) != `"4611686018427387905"` {
+		t.Fatalf("integer wire form = %+v", sel.Rows[0][0])
+	}
+	if row := goValues(t, sel.Rows[1]); row[0] != int64(2) || row[2] != "two" {
+		t.Fatalf("named row = %#v", row)
+	}
+	if res := stmtResult(t, r.Results[4]); len(res.Rows) != 0 || len(res.Cols) != 1 {
+		t.Fatalf("want_rows false = %+v", res)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	r := f.send(t, "demo.localhost", nil, nil,
+		exec("CREATE TABLE t(x UNIQUE)"),
+		exec("SELEC 1"),
+		exec("INSERT INTO t VALUES (1)"),
+		exec("INSERT INTO t VALUES (1)"),
+		exec("SELECT 1; SELECT 2"),
+		exec("SELECT 1; -- trailing comment"),
+		exec("   "),
+		StreamRequest{Type: "execute", Stmt: &Stmt{SQL: str("SELECT :nope"), NamedArgs: []NamedArg{{Name: "x", Value: Null()}}}},
+		StreamRequest{Type: "teleport"},
+		StreamRequest{Type: "execute", Stmt: &Stmt{SQLID: new(int32)}},
+		closeReq(),
+		exec("SELECT 1"),
+	)
+	want := []string{"", "SQLITE_ERROR", "", "SQLITE_CONSTRAINT", "SQL_MANY_STATEMENTS", "", "SQL_NO_STATEMENT",
+		"ARGS_INVALID", "REQUEST_UNKNOWN", "SQL_ID_UNKNOWN", "", "STREAM_CLOSED"}
+	for i, code := range want {
+		got := r.Results[i]
+		if code == "" && got.Type != "ok" || code != "" && (got.Error == nil || got.Error.Code != code) {
+			t.Fatalf("result %d = %s %+v, want code %q", i, got.Type, got.Error, code)
+		}
+	}
+	if !strings.Contains(r.Results[3].Error.Message, "UNIQUE constraint failed") {
+		t.Fatalf("constraint message = %q", r.Results[3].Error.Message)
+	}
+
+	r = f.send(t, "nope.localhost", nil, nil, exec("SELECT 1"))
+	if r.Status != http.StatusNotFound || !strings.Contains(r.Message, "unknown database") {
+		t.Fatalf("unknown database = %+v", r)
+	}
+	r = f.send(t, "dev--demo.localhost", nil, nil, exec("SELECT 1"))
+	if r.Status != http.StatusNotFound || !strings.Contains(r.Message, "unknown branch") {
+		t.Fatalf("unknown branch = %+v", r)
+	}
+	r = f.send(t, "demo.localhost", str("made-up"), nil, exec("SELECT 1"))
+	if r.Status != http.StatusBadRequest || r.Code != "STREAM_EXPIRED" {
+		t.Fatalf("unknown baton = %+v", r)
+	}
+	resp, err := http.Get(f.url + "/v1/databases")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("management API on the bare host: %v %v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+}
+
+func TestTransactionAcrossRequests(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), closeReq())
+
+	r := f.send(t, host, nil, nil, exec("BEGIN"))
+	if r.Baton == nil || f.server.Streams() != 1 {
+		t.Fatalf("BEGIN = %+v", r)
+	}
+	first := *r.Baton
+	r = f.send(t, host, r.Baton, nil, exec("INSERT INTO t VALUES (1)"), StreamRequest{Type: "get_autocommit"})
+	if r.Baton == nil || *r.Baton == first || r.Results[1].Response.IsAutocommit == nil || *r.Results[1].Response.IsAutocommit {
+		t.Fatalf("insert in tx = %+v", r)
+	}
+	second := *r.Baton
+	if r := f.send(t, host, &first, nil, exec("SELECT 1")); r.Code != "STREAM_EXPIRED" {
+		t.Fatalf("old baton reused: %+v", r)
+	}
+
+	blocked := make(chan reply, 1)
+	go func() { blocked <- f.send(t, host, nil, nil, exec("SELECT count(*) FROM t"), closeReq()) }()
+	select {
+	case r := <-blocked:
+		t.Fatalf("other stream ran while a transaction held the branch: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	r = f.send(t, host, &second, nil, exec("COMMIT"), closeReq())
+	if r.Baton != nil || r.Results[0].Type != "ok" {
+		t.Fatalf("COMMIT = %+v", r)
+	}
+	if n, _ := stmtResult(t, (<-blocked).Results[0]).Rows[0][0].Go(); n != int64(1) {
+		t.Fatalf("waiting reader saw %v rows, want 1", n)
+	}
+	if f.server.Streams() != 0 {
+		t.Fatalf("%d streams left", f.server.Streams())
+	}
+
+	r = f.send(t, host, nil, nil, exec("BEGIN"), exec("INSERT INTO t VALUES (2)"), closeReq())
+	if r.Baton != nil || f.count(t, host) != 1 {
+		t.Fatalf("close inside a transaction must roll back: %+v, count %d", r, f.count(t, host))
+	}
+}
+
+func TestIdleTransactionRollsBack(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TxTimeout = 100 * time.Millisecond
+	f := newFixture(t, cfg)
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), closeReq())
+	r := f.send(t, host, nil, nil, exec("BEGIN"), exec("INSERT INTO t VALUES (1)"))
+	time.Sleep(300 * time.Millisecond)
+	if r := f.send(t, host, r.Baton, nil, exec("COMMIT")); r.Code != "STREAM_EXPIRED" {
+		t.Fatalf("expired baton = %+v", r)
+	}
+	if n := f.count(t, host); n != 0 {
+		t.Fatalf("abandoned transaction kept %d rows", n)
+	}
+
+	r = f.send(t, host, nil, nil, exec("SELECT 1"))
+	time.Sleep(300 * time.Millisecond)
+	if r := f.send(t, host, r.Baton, nil, exec("SELECT 2"), closeReq()); r.Status != http.StatusOK {
+		t.Fatalf("stream outside a transaction must outlive the tx timeout: %+v", r)
+	}
+}
+
+func TestBatchConditions(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x UNIQUE)"), closeReq())
+	step := func(i int) *int { return &i }
+	ok := func(i int) *BatchCond { return &BatchCond{Type: "ok", Step: step(i)} }
+	not := func(c *BatchCond) *BatchCond { return &BatchCond{Type: "not", Cond: c} }
+	txBatch := func(stmts ...string) StreamRequest {
+		steps := []BatchStep{{Stmt: Stmt{SQL: str("BEGIN DEFERRED")}}}
+		for i, s := range stmts {
+			steps = append(steps, BatchStep{Condition: ok(i), Stmt: Stmt{SQL: str(s)}})
+		}
+		last := len(stmts)
+		steps = append(steps,
+			BatchStep{Condition: &BatchCond{Type: "and", Conds: []BatchCond{*ok(last), *not(&BatchCond{Type: "is_autocommit"})}}, Stmt: Stmt{SQL: str("COMMIT")}},
+			BatchStep{Condition: not(ok(last + 1)), Stmt: Stmt{SQL: str("ROLLBACK")}})
+		return StreamRequest{Type: "batch", Batch: &Batch{Steps: steps}}
+	}
+	batchResult := func(r result) BatchResult {
+		var br BatchResult
+		if err := json.Unmarshal(r.Response.Result, &br); err != nil {
+			t.Fatal(err)
+		}
+		return br
+	}
+
+	r := f.send(t, host, nil, nil, txBatch("INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (3)"), closeReq())
+	br := batchResult(r.Results[0])
+	if br.StepErrors[2] == nil || br.StepErrors[2].Code != "SQLITE_CONSTRAINT" || br.StepResults[3] != nil || br.StepErrors[3] != nil ||
+		br.StepResults[4] != nil || br.StepResults[5] == nil {
+		t.Fatalf("failing batch = %+v", br)
+	}
+	if n := f.count(t, host); n != 0 {
+		t.Fatalf("failed batch left %d rows", n)
+	}
+
+	r = f.send(t, host, nil, nil,
+		StreamRequest{Type: "store_sql", SQLID: new(int32), SQL: str("INSERT INTO t VALUES (?)")},
+		StreamRequest{Type: "batch", Batch: &Batch{Steps: []BatchStep{
+			{Stmt: Stmt{SQLID: new(int32), Args: []Value{Integer(1)}}},
+			{Condition: ok(0), Stmt: Stmt{SQLID: new(int32), Args: []Value{Integer(2)}}},
+			{Condition: ok(5), Stmt: Stmt{SQL: str("SELECT 1")}},
+		}}},
+		closeReq())
+	if r.Results[1].Type != "error" || r.Results[1].Error.Code != "BATCH_COND_INVALID" {
+		t.Fatalf("forward condition = %+v", r.Results[1])
+	}
+	r = f.send(t, host, nil, nil, txBatch("INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)"), closeReq())
+	if br := batchResult(r.Results[0]); br.StepResults[3] == nil || br.StepResults[4] != nil || f.count(t, host) != 2 {
+		t.Fatalf("good batch = %+v, count %d", br, f.count(t, host))
+	}
+}
+
+func TestSequenceDescribeReadonly(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	r := f.send(t, host, nil, nil,
+		StreamRequest{Type: "sequence", SQL: str("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")},
+		StreamRequest{Type: "describe", SQL: str("SELECT x FROM t WHERE x > :min")},
+		exec("BEGIN TRANSACTION READONLY"),
+		exec("SELECT count(*) FROM t"),
+		exec("COMMIT"),
+		closeReq())
+	for i, res := range r.Results {
+		if res.Type != "ok" {
+			t.Fatalf("result %d = %+v", i, res.Error)
+		}
+	}
+	var d DescribeResult
+	if err := json.Unmarshal(r.Results[1].Response.Result, &d); err != nil {
+		t.Fatal(err)
+	}
+	if !d.IsReadonly || len(d.Params) != 1 || *d.Params[0].Name != ":min" || len(d.Cols) != 1 || d.Cols[0].Name != "x" || *d.Cols[0].Decltype != "INTEGER" {
+		t.Fatalf("describe = %+v", d)
+	}
+	if n, _ := stmtResult(t, r.Results[3]).Rows[0][0].Go(); n != int64(2) {
+		t.Fatalf("count = %v", n)
+	}
+}
+
+func TestReadAtLsn(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	first := f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), exec("INSERT INTO t VALUES (1)"), closeReq()).Lsn
+	f.send(t, host, nil, nil, exec("INSERT INTO t VALUES (2)"), closeReq())
+
+	r := f.send(t, host, nil, map[string]string{AtLsnHeader: first}, exec("SELECT count(*) FROM t"), exec("INSERT INTO t VALUES (9)"))
+	if n, _ := stmtResult(t, r.Results[0]).Rows[0][0].Go(); n != int64(1) || r.Lsn != first || r.Baton != nil {
+		t.Fatalf("read at %s = %+v", first, r)
+	}
+	if r.Results[1].Type != "error" {
+		t.Fatal("write at an LSN succeeded")
+	}
+	if r := f.send(t, host, str("x"), map[string]string{AtLsnHeader: first}, exec("SELECT 1")); r.Status != http.StatusBadRequest {
+		t.Fatalf("baton with %s = %+v", AtLsnHeader, r)
+	}
+	if r := f.send(t, host, nil, map[string]string{AtLsnHeader: "zz"}, exec("SELECT 1")); r.Status != http.StatusBadRequest {
+		t.Fatalf("bad lsn = %+v", r)
+	}
+}

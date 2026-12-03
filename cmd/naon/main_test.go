@@ -13,6 +13,7 @@ import (
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
+	"github.com/Fadil-Tao/naon/internal/controlplane/hrana"
 	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 )
 
@@ -28,12 +29,14 @@ func server(t *testing.T) string {
 		t.Fatal(err)
 	}
 	computes := controlplane.NewComputes(cp)
-	srv := httptest.NewServer(httpapi.Handler(cp, computes))
+	sql := hrana.New(cp, computes, hrana.DefaultConfig())
+	srv := httptest.NewServer(sql.Wrap(httpapi.Handler(cp, computes)))
 	t.Cleanup(func() {
 		srv.Close()
+		sql.Close()
 		computes.Close()
 	})
-	return srv.URL
+	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
 }
 
 func naon(t *testing.T, host, stdin string, args ...string) (string, error) {
@@ -43,20 +46,24 @@ func naon(t *testing.T, host, stdin string, args ...string) (string, error) {
 	return out.String(), err
 }
 
-func shellSession(t *testing.T) *session {
+func shellSession(t *testing.T) *hrana.Client {
 	t.Helper()
 	host := server(t)
 	if _, err := naon(t, host, "", "db", "create", "shop"); err != nil {
 		t.Fatal(err)
 	}
-	s, err := openSession(context.Background(), httpapi.NewClient(host), "shop", "main", "")
+	u, err := databaseURL(host, "shop", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openSession(context.Background(), u, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 
-func runShell(t *testing.T, s *session, input string, interactive bool) (string, error) {
+func runShell(t *testing.T, s *hrana.Client, input string, interactive bool) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
 	err := shell(context.Background(), strings.NewReader(input), &out, s, interactive)
@@ -112,15 +119,23 @@ func TestShellErrors(t *testing.T) {
 	if err != nil || !strings.Contains(out, "error:") || !strings.Contains(out, "2\n2\n") {
 		t.Fatalf("interactive = %q, %v; want error printed then continue", out, err)
 	}
-	out, err = runShell(t, s, "BEGIN;\n", true)
-	if err != nil || !strings.Contains(out, "error:") {
-		t.Fatalf("BEGIN = %q, %v; want an error", out, err)
+}
+
+func TestShellTransaction(t *testing.T) {
+	s := shellSession(t)
+	out, err := runShell(t, s, "CREATE TABLE t(x);\nBEGIN;\nINSERT INTO t VALUES (1);\nSELECT count(*) AS n FROM t;\nROLLBACK;\nSELECT count(*) AS n FROM t;\n", true)
+	if err != nil || !strings.Contains(out, "n\n1\n") || !strings.Contains(out, "n\n0\n") || !strings.Contains(out, "naon*> ") {
+		t.Fatalf("rollback session = %q, %v", out, err)
+	}
+	out, err = runShell(t, s, "BEGIN;\nINSERT INTO t VALUES (2);\nCOMMIT;\nSELECT x FROM t;\n", false)
+	if err != nil || out != "x\n2\n" {
+		t.Fatalf("commit session = %q, %v", out, err)
 	}
 }
 
 func TestShellMetaCommands(t *testing.T) {
 	s := shellSession(t)
-	start := s.lsn
+	start := s.Lsn()
 	out, err := runShell(t, s, ".lsn\n.help\n.what\n.quit\nSELECT 1;\n", false)
 	if err != nil {
 		t.Fatal(err)
@@ -133,8 +148,8 @@ func TestShellMetaCommands(t *testing.T) {
 		t.Fatalf("prompts missing: %q", out)
 	}
 	out, _ = runShell(t, s, "CREATE TABLE t(x);\n.lsn\nSELECT 'x\n.lsn';\n", false)
-	if s.lsn == start || strings.Count(out, s.lsn) != 1 || !strings.Contains(out, "x\n.lsn") {
-		t.Fatalf("meta command inside a statement: %q (lsn %s, was %s)", out, s.lsn, start)
+	if s.Lsn() == start || strings.Count(out, s.Lsn()) != 1 || !strings.Contains(out, "x\n.lsn") {
+		t.Fatalf("meta command inside a statement: %q (lsn %s, was %s)", out, s.Lsn(), start)
 	}
 }
 
@@ -178,8 +193,15 @@ func TestCommands(t *testing.T) {
 		t.Fatalf("show = %q, %v", out, err)
 	}
 	out, err = naon(t, host, "", "db", "url", "shop", "-branch", "dev")
-	if err != nil || out != host+"/v1/databases/shop/branches/dev\n" {
-		t.Fatalf("url = %q, %v", out, err)
+	want := strings.Replace(host, "localhost", "dev--shop.localhost", 1)
+	if err != nil || out != want+"\n" {
+		t.Fatalf("url = %q, %v; want %s", out, err, want)
+	}
+	if out, err := naon(t, host, "SELECT x FROM t ORDER BY x;\n", "shell", want); err != nil || out != "x\n1\n" {
+		t.Fatalf("shell <url> = %q, %v", out, err)
+	}
+	if out, _ := naon(t, host, "", "db", "url", "shop"); out != strings.Replace(host, "localhost", "shop.localhost", 1)+"\n" {
+		t.Fatalf("main url = %q", out)
 	}
 }
 
@@ -202,7 +224,8 @@ func TestPositional(t *testing.T) {
 func TestRunUsage(t *testing.T) {
 	host := server(t)
 	for _, args := range [][]string{nil, {"db"}, {"db", "drop", "x"}, {"what", "x"}, {"-bad"}, {"db", "create"},
-		{"db", "shell", "shop", "-at", "zz"}, {"db", "branch", "shop", "dev", "-at", "zz"}} {
+		{"db", "shell", "shop", "-at", "zz"}, {"db", "branch", "shop", "dev", "-at", "zz"}, {"shell"}, {"shell", "a", "b"},
+		{"-host", "http://10.0.0.5:8080", "db", "url", "shop"}, {"-host", "http://10.0.0.5:8080", "db", "shell", "shop"}} {
 		if _, err := naon(t, host, "", args...); !errors.Is(err, errUsage) {
 			t.Fatalf("run %v: %v, want usage error", args, err)
 		}

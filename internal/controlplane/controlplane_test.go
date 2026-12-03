@@ -373,12 +373,17 @@ func TestConfig(t *testing.T) {
 	if _, err := cp.Status(context.Background(), "nope"); !errors.Is(err, ErrNoDatabase) {
 		t.Fatalf("status on unknown db: %v", err)
 	}
-	for _, name := range []string{"", "a/b", "a b", "../x", strings.Repeat("x", 64)} {
+	for _, name := range []string{"", "a/b", "a b", "../x", strings.Repeat("x", 31), "Shop", "a_b", "a--b", "-a", "a-", "a.b"} {
 		if _, err := cp.CreateDatabase(context.Background(), name); !errors.Is(err, ErrBadName) {
 			t.Fatalf("create %q: %v, want ErrBadName", name, err)
 		}
 		if _, err := cp.Branch(context.Background(), "shop", name, "main", 0); !errors.Is(err, ErrBadName) {
 			t.Fatalf("branch %q: %v, want ErrBadName", name, err)
+		}
+	}
+	for _, name := range []string{"a", "my-shop-2", strings.Repeat("x", 30)} {
+		if err := validName(name); err != nil {
+			t.Fatalf("valid name %q rejected: %v", name, err)
 		}
 	}
 

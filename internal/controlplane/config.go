@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 
@@ -19,14 +20,14 @@ const (
 	DefaultSegmentSize = 16 << 20
 	StartLsn           = lsn.Lsn(0x100)
 	StateFileName      = "state.toml"
-	maxNameLen         = 63
+	maxNameLen         = 30
 )
 
 var (
 	ErrNoDatabase = errors.New("controlplane: unknown database")
 	ErrNoBranch   = errors.New("controlplane: unknown branch")
 	ErrBadConfig  = errors.New("controlplane: bad config")
-	ErrBadName    = errors.New("controlplane: names are 1-63 letters, digits, - or _")
+	ErrBadName    = errors.New("controlplane: names are 1-30 lowercase letters, digits or single -, not starting or ending with -")
 )
 
 type Service struct {
@@ -129,13 +130,15 @@ func (s *state) resolve(db, branch string) (ids.TenantID, ids.TimelineID, Branch
 }
 
 func validName(name string) error {
-	if len(name) == 0 || len(name) > maxNameLen {
-		return fmt.Errorf("%w: %q", ErrBadName, name)
-	}
+	bad := len(name) == 0 || len(name) > maxNameLen ||
+		strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") || strings.Contains(name, "--")
 	for _, r := range name {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
-			return fmt.Errorf("%w: %q", ErrBadName, name)
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			bad = true
 		}
+	}
+	if bad {
+		return fmt.Errorf("%w: %q", ErrBadName, name)
 	}
 	return nil
 }

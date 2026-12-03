@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
+	"github.com/Fadil-Tao/naon/internal/controlplane/hrana"
 	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 )
 
@@ -39,10 +40,12 @@ func main() {
 		log.Fatal(err)
 	}
 	computes := controlplane.NewComputes(cp)
-	api := &http.Server{Handler: httpapi.Handler(cp, computes)}
+	hranaServer := hrana.New(cp, computes, cfg.hrana())
+	api := &http.Server{Handler: hranaServer.Wrap(httpapi.Handler(cp, computes))}
 	errc := make(chan error, 1)
 	go func() { errc <- api.Serve(ln) }()
-	log.Printf("controlplane: http on %s, workdir %s, pageserver %s, %d safekeepers", ln.Addr(), *workdir, cfg.Pageserver.Addr, len(cfg.Safekeepers))
+	log.Printf("controlplane: http on %s, hrana on *.%v, workdir %s, pageserver %s, %d safekeepers",
+		ln.Addr(), cfg.HranaDomains, *workdir, cfg.Pageserver.Addr, len(cfg.Safekeepers))
 
 	select {
 	case <-ctx.Done():
@@ -50,7 +53,9 @@ func main() {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
-	if err := errors.Join(err, api.Shutdown(shutdown), computes.Close()); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	shutdownErr := api.Shutdown(shutdown)
+	hranaServer.Close()
+	if err := errors.Join(err, shutdownErr, computes.Close()); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }
