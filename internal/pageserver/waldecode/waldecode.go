@@ -56,17 +56,33 @@ func (s *SQLite) Next() (Batch, bool, error) {
 	b := Batch{EndLsn: rec.End}
 	switch r := rec.Rec.(type) {
 	case walrecord.PageImage:
-		b.Puts = []inmemory.Put{{Key: PageKey(r.Page), Lsn: rec.End, Value: value.Image(r.Data)}}
+		b.Puts = []inmemory.Put{imagePut(r, rec.End)}
 	case walrecord.PagePatch:
-		ranges := make([]value.PatchRange, len(r.Ranges))
-		for i, rg := range r.Ranges {
-			ranges[i] = value.PatchRange{Off: rg.Off, Data: rg.Data}
-		}
-		b.Puts = []inmemory.Put{{Key: PageKey(r.Page), Lsn: rec.End, Value: value.Record(value.PagePatch{Ranges: ranges})}}
+		b.Puts = []inmemory.Put{patchPut(r, rec.End)}
 	case walrecord.Commit:
+		b.Commit = true
+	case walrecord.Transaction:
+		for _, img := range r.Images {
+			b.Puts = append(b.Puts, imagePut(img, rec.End))
+		}
+		for _, p := range r.Patches {
+			b.Puts = append(b.Puts, patchPut(p, rec.End))
+		}
 		b.Commit = true
 	default:
 		return Batch{}, false, fmt.Errorf("waldecode: unexpected record %T", r)
 	}
 	return b, true, nil
+}
+
+func imagePut(r walrecord.PageImage, at lsn.Lsn) inmemory.Put {
+	return inmemory.Put{Key: PageKey(r.Page), Lsn: at, Value: value.Image(r.Data)}
+}
+
+func patchPut(r walrecord.PagePatch, at lsn.Lsn) inmemory.Put {
+	ranges := make([]value.PatchRange, len(r.Ranges))
+	for i, rg := range r.Ranges {
+		ranges[i] = value.PatchRange{Off: rg.Off, Data: rg.Data}
+	}
+	return inmemory.Put{Key: PageKey(r.Page), Lsn: at, Value: value.Record(value.PagePatch{Ranges: ranges})}
 }

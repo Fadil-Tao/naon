@@ -17,16 +17,33 @@ func randBytes(r *rand.Rand, n int) []byte {
 	return b
 }
 
+func randImage(r *rand.Rand) PageImage {
+	return PageImage{Page: r.Uint32(), Data: randBytes(r, r.Intn(200))}
+}
+
+func randPatch(r *rand.Rand) PagePatch {
+	p := PagePatch{Page: r.Uint32()}
+	for i := r.Intn(5); i > 0; i-- {
+		p.Ranges = append(p.Ranges, Range{Off: r.Uint32(), Data: randBytes(r, r.Intn(20))})
+	}
+	return p
+}
+
 func randRecord(r *rand.Rand) Record {
-	switch r.Intn(3) {
+	switch r.Intn(4) {
 	case 0:
-		return PageImage{Page: r.Uint32(), Data: randBytes(r, r.Intn(200))}
+		return randImage(r)
 	case 1:
-		p := PagePatch{Page: r.Uint32()}
-		for i := r.Intn(5); i > 0; i-- {
-			p.Ranges = append(p.Ranges, Range{Off: r.Uint32(), Data: randBytes(r, r.Intn(20))})
+		return randPatch(r)
+	case 2:
+		var t Transaction
+		for i := r.Intn(4); i > 0; i-- {
+			t.Images = append(t.Images, randImage(r))
 		}
-		return p
+		for i := r.Intn(4); i > 0; i-- {
+			t.Patches = append(t.Patches, randPatch(r))
+		}
+		return t
 	default:
 		return Commit{TxnID: r.Uint64(), Timestamp: r.Int63() - r.Int63()}
 	}
@@ -51,6 +68,22 @@ func equal(a, b Record) bool {
 	case Commit:
 		y, ok := b.(Commit)
 		return ok && x == y
+	case Transaction:
+		y, ok := b.(Transaction)
+		if !ok || len(x.Images) != len(y.Images) || len(x.Patches) != len(y.Patches) {
+			return false
+		}
+		for i := range x.Images {
+			if !equal(x.Images[i], y.Images[i]) {
+				return false
+			}
+		}
+		for i := range x.Patches {
+			if !equal(x.Patches[i], y.Patches[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -247,14 +280,20 @@ func TestBadBodiesWithValidChecksum(t *testing.T) {
 		return b
 	}
 	cases := map[string][]byte{
-		"unknown kind":           mk(9, nil),
-		"image without page":     mk(KindPageImage, []byte{1, 2}),
-		"patch range too long":   mk(KindPagePatch, append(u32(1, 1, 0, 100), 1, 2, 3)),
-		"patch count too large":  mk(KindPagePatch, u32(1, 0xFFFFFFFF)),
-		"patch trailing bytes":   mk(KindPagePatch, append(u32(1, 0), 9)),
-		"commit too short":       mk(KindCommit, make([]byte, 15)),
-		"commit trailing bytes":  mk(KindCommit, make([]byte, 17)),
-		"patch missing a length": mk(KindPagePatch, u32(1, 1, 5)),
+		"unknown kind":             mk(9, nil),
+		"image without page":       mk(KindPageImage, []byte{1, 2}),
+		"patch range too long":     mk(KindPagePatch, append(u32(1, 1, 0, 100), 1, 2, 3)),
+		"patch count too large":    mk(KindPagePatch, u32(1, 0xFFFFFFFF)),
+		"patch trailing bytes":     mk(KindPagePatch, append(u32(1, 0), 9)),
+		"commit too short":         mk(KindCommit, make([]byte, 15)),
+		"commit trailing bytes":    mk(KindCommit, make([]byte, 17)),
+		"patch missing a length":   mk(KindPagePatch, u32(1, 1, 5)),
+		"tx image count too large": mk(KindTransaction, u32(0xFFFFFFFF)),
+		"tx image too long":        mk(KindTransaction, append(u32(1, 3, 100), 1, 2, 3, 4)),
+		"tx missing patch count":   mk(KindTransaction, u32(0)),
+		"tx patch count too large": mk(KindTransaction, u32(0, 0xFFFFFFFF)),
+		"tx bad patch":             mk(KindTransaction, u32(0, 1, 7, 0xFFFFFFFF)),
+		"tx trailing bytes":        mk(KindTransaction, append(u32(0, 0), 9)),
 	}
 	for name, rec := range cases {
 		d, _ := NewDecoder(0)
@@ -267,6 +306,11 @@ func TestBadBodiesWithValidChecksum(t *testing.T) {
 	d.Feed(mk(KindPageImage, u32(3)))
 	if got, ok, err := d.Next(); err != nil || !ok || !equal(got.Rec, PageImage{Page: 3}) {
 		t.Fatalf("empty image: %#v %v %v", got, ok, err)
+	}
+	d, _ = NewDecoder(0)
+	d.Feed(mk(KindTransaction, u32(0, 0)))
+	if got, ok, err := d.Next(); err != nil || !ok || !equal(got.Rec, Transaction{}) {
+		t.Fatalf("empty transaction: %#v %v %v", got, ok, err)
 	}
 }
 

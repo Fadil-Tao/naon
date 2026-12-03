@@ -84,6 +84,40 @@ func TestBatches(t *testing.T) {
 	}
 }
 
+func TestTransactionBatch(t *testing.T) {
+	stream, err := walrecord.Append(nil, walrecord.Transaction{
+		Images:  []walrecord.PageImage{{Page: 1, Data: []byte("one")}, {Page: 4, Data: []byte("four")}},
+		Patches: []walrecord.PagePatch{{Page: 2, Ranges: []walrecord.Range{{Off: 5, Data: []byte("xy")}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewSQLite(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Feed(stream)
+	b, ok, err := d.Next()
+	if err != nil || !ok || !b.Commit || len(b.Puts) != 3 || b.EndLsn != 64+lsn.Lsn(len(stream)) {
+		t.Fatalf("batch: %+v %v %v", b, ok, err)
+	}
+	for _, p := range b.Puts {
+		if p.Lsn != b.EndLsn {
+			t.Fatalf("put %s at %s, want %s", p.Key, p.Lsn, b.EndLsn)
+		}
+	}
+	if b.Puts[0].Key != PageKey(1) || string(b.Puts[0].Value.ImageBytes()) != "one" {
+		t.Fatalf("first image: %+v", b.Puts[0])
+	}
+	if b.Puts[1].Key != PageKey(4) || string(b.Puts[1].Value.ImageBytes()) != "four" {
+		t.Fatalf("second image: %+v", b.Puts[1])
+	}
+	pp, isPatch := b.Puts[2].Value.WalRecord().(value.PagePatch)
+	if b.Puts[2].Key != PageKey(2) || !isPatch || len(pp.Ranges) != 1 || pp.Ranges[0].Off != 5 || string(pp.Ranges[0].Data) != "xy" {
+		t.Fatalf("patch: %+v", b.Puts[2])
+	}
+}
+
 func TestCorruptionStopsTheDecoder(t *testing.T) {
 	stream, _ := walrecord.Append(nil, walrecord.Commit{TxnID: 1})
 	stream[len(stream)-9] ^= 1

@@ -18,9 +18,10 @@ const (
 type Kind uint8
 
 const (
-	KindPageImage Kind = 1
-	KindPagePatch Kind = 2
-	KindCommit    Kind = 3
+	KindPageImage   Kind = 1
+	KindPagePatch   Kind = 2
+	KindCommit      Kind = 3
+	KindTransaction Kind = 4
 )
 
 var (
@@ -56,9 +57,15 @@ type Commit struct {
 	Timestamp int64
 }
 
-func (PageImage) Kind() Kind { return KindPageImage }
-func (PagePatch) Kind() Kind { return KindPagePatch }
-func (Commit) Kind() Kind    { return KindCommit }
+type Transaction struct {
+	Images  []PageImage
+	Patches []PagePatch
+}
+
+func (PageImage) Kind() Kind   { return KindPageImage }
+func (PagePatch) Kind() Kind   { return KindPagePatch }
+func (Commit) Kind() Kind      { return KindCommit }
+func (Transaction) Kind() Kind { return KindTransaction }
 
 func (r PageImage) appendBody(b []byte) []byte {
 	b = binary.BigEndian.AppendUint32(b, r.Page)
@@ -79,6 +86,20 @@ func (r PagePatch) appendBody(b []byte) []byte {
 func (r Commit) appendBody(b []byte) []byte {
 	b = binary.BigEndian.AppendUint64(b, r.TxnID)
 	return binary.BigEndian.AppendUint64(b, uint64(r.Timestamp))
+}
+
+func (r Transaction) appendBody(b []byte) []byte {
+	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Images)))
+	for _, img := range r.Images {
+		b = binary.BigEndian.AppendUint32(b, img.Page)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(img.Data)))
+		b = append(b, img.Data...)
+	}
+	b = binary.BigEndian.AppendUint32(b, uint32(len(r.Patches)))
+	for _, p := range r.Patches {
+		b = p.appendBody(b)
+	}
+	return b
 }
 
 func padding(n int) int { return (Align - n%Align) % Align }
@@ -195,6 +216,52 @@ func (r *reader) take(n uint32) []byte {
 	return v
 }
 
+func (r *reader) count(minSize uint64) (uint32, error) {
+	n := r.u32()
+	if uint64(n)*minSize > uint64(len(r.b)) {
+		return 0, errors.New("count too large")
+	}
+	return n, nil
+}
+
+func (r *reader) patch() (PagePatch, error) {
+	page := r.u32()
+	n, err := r.count(8)
+	if err != nil {
+		return PagePatch{}, err
+	}
+	ranges := make([]Range, n)
+	for i := range ranges {
+		off := r.u32()
+		ln := r.u32()
+		ranges[i] = Range{Off: off, Data: r.take(ln)}
+	}
+	return PagePatch{Page: page, Ranges: ranges}, nil
+}
+
+func (r *reader) transaction() (Transaction, error) {
+	n, err := r.count(8)
+	if err != nil {
+		return Transaction{}, err
+	}
+	var t Transaction
+	for range n {
+		page := r.u32()
+		t.Images = append(t.Images, PageImage{Page: page, Data: r.take(r.u32())})
+	}
+	if n, err = r.count(8); err != nil {
+		return Transaction{}, err
+	}
+	for range n {
+		p, err := r.patch()
+		if err != nil {
+			return Transaction{}, err
+		}
+		t.Patches = append(t.Patches, p)
+	}
+	return t, nil
+}
+
 func decodeBody(k Kind, body []byte) (Record, error) {
 	r := &reader{b: body}
 	var rec Record
@@ -203,21 +270,20 @@ func decodeBody(k Kind, body []byte) (Record, error) {
 		page := r.u32()
 		rec = PageImage{Page: page, Data: r.take(uint32(len(r.b)))}
 	case KindPagePatch:
-		page := r.u32()
-		n := r.u32()
-		if uint64(n)*8 > uint64(len(r.b)) {
-			return nil, errors.New("range count too large")
+		p, err := r.patch()
+		if err != nil {
+			return nil, err
 		}
-		ranges := make([]Range, n)
-		for i := range ranges {
-			off := r.u32()
-			ln := r.u32()
-			ranges[i] = Range{Off: off, Data: r.take(ln)}
-		}
-		rec = PagePatch{Page: page, Ranges: ranges}
+		rec = p
 	case KindCommit:
 		txn := r.u64()
 		rec = Commit{TxnID: txn, Timestamp: int64(r.u64())}
+	case KindTransaction:
+		t, err := r.transaction()
+		if err != nil {
+			return nil, err
+		}
+		rec = t
 	default:
 		return nil, fmt.Errorf("unknown kind %d", k)
 	}

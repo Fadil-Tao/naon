@@ -48,6 +48,11 @@ func (r *Reader) Size() (int64, error) {
 	return int64(count) * int64(len(first)), nil
 }
 
+func (r *Reader) PageSize() (int, error) {
+	first, err := r.firstPage()
+	return len(first), err
+}
+
 func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	first, err := r.firstPage()
 	if err != nil {
