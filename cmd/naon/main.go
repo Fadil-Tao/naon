@@ -25,6 +25,9 @@ const usage = `usage: naon [-config path] <command>
   db shell <name> [-branch main] [-at lsn]
   db list
   db show <name>
+
+Without a config file, db commands create one from NAON_PAGESERVER (addr=http)
+and NAON_SAFEKEEPERS (comma-separated addr=http) when those are set.
 `
 
 var errUsage = errors.New("bad usage")
@@ -54,7 +57,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case len(rest) >= 1 && rest[0] == "init":
 		return cmdInit(*config, rest[1:], out)
 	case len(rest) >= 2 && rest[0] == "db":
-		cp, err := controlplane.Load(*config)
+		cp, err := load(*config)
 		if err != nil {
 			return err
 		}
@@ -72,6 +75,41 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 	}
 	return errUsage
+}
+
+func load(path string) (*controlplane.ControlPlane, error) {
+	cp, err := controlplane.Load(path)
+	if !errors.Is(err, controlplane.ErrNoConfig) || os.Getenv("NAON_PAGESERVER") == "" {
+		return cp, err
+	}
+	cfg, err := configFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if err := controlplane.Init(path, cfg); err != nil {
+		return nil, err
+	}
+	return controlplane.Load(path)
+}
+
+func configFromEnv() (controlplane.Config, error) {
+	var cfg controlplane.Config
+	ps, err := parseService(os.Getenv("NAON_PAGESERVER"))
+	if err != nil {
+		return cfg, fmt.Errorf("NAON_PAGESERVER: %w", err)
+	}
+	cfg.Pageserver = ps
+	for _, v := range strings.Split(os.Getenv("NAON_SAFEKEEPERS"), ",") {
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		sk, err := parseService(v)
+		if err != nil {
+			return cfg, fmt.Errorf("NAON_SAFEKEEPERS: %w", err)
+		}
+		cfg.Safekeepers = append(cfg.Safekeepers, sk)
+	}
+	return cfg, nil
 }
 
 func cmdInit(path string, args []string, out io.Writer) error {

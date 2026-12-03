@@ -1,6 +1,19 @@
+x-naon: &naon
+  image: naon:dev
+  build: .
+
+x-safekeeper: &safekeeper
+  <<: *naon
+  command: ["safekeeper", "-dir", "/data", "-listen", ":5454", "-http", ":7676"]
+  healthcheck:
+    test: ["CMD", "nc", "-z", "localhost", "7676"]
+    interval: 1s
+    retries: 30
+
 services:
   minio:
     image: minio/minio
+    profiles: ["s3"]
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: naon
@@ -13,6 +26,7 @@ services:
 
   create-bucket:
     image: minio/mc
+    profiles: ["s3"]
     depends_on:
       - minio
     entrypoint: >
@@ -21,5 +35,64 @@ services:
       mc mb --ignore-existing local/naon;
       "
 
+  sk1:
+    <<: *safekeeper
+    volumes: ["sk1-data:/data"]
+  sk2:
+    <<: *safekeeper
+    volumes: ["sk2-data:/data"]
+  sk3:
+    <<: *safekeeper
+    volumes: ["sk3-data:/data"]
+
+  pageserver:
+    <<: *naon
+    command: ["pageserver", "-D", "/data"]
+    volumes:
+      - pageserver-data:/data
+    configs:
+      - source: pageserver-toml
+        target: /data/pageserver.toml
+    ports:
+      - "9898:9898"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "9898"]
+      interval: 1s
+      retries: 30
+
+  naon:
+    <<: *naon
+    profiles: ["cli"]
+    entrypoint: ["naon"]
+    environment:
+      NAON_CONFIG: /state/naon.toml
+      NAON_PAGESERVER: pageserver:64000=http://pageserver:9898
+      NAON_SAFEKEEPERS: sk1:5454=http://sk1:7676,sk2:5454=http://sk2:7676,sk3:5454=http://sk3:7676
+    volumes:
+      - naon-state:/state
+    stdin_open: true
+    tty: true
+    depends_on:
+      sk1: { condition: service_healthy }
+      sk2: { condition: service_healthy }
+      sk3: { condition: service_healthy }
+      pageserver: { condition: service_healthy }
+
+configs:
+  pageserver-toml:
+    content: |
+      listen_pg_addr   = "0.0.0.0:64000"
+      listen_http_addr = "0.0.0.0:9898"
+      safekeepers = [
+        { addr = "sk1:5454", http = "http://sk1:7676" },
+        { addr = "sk2:5454", http = "http://sk2:7676" },
+        { addr = "sk3:5454", http = "http://sk3:7676" },
+      ]
+
 volumes:
   minio-data:
+  sk1-data:
+  sk2-data:
+  sk3-data:
+  pageserver-data:
+  naon-state:

@@ -132,6 +132,46 @@ func TestParseService(t *testing.T) {
 	}
 }
 
+func TestConfigFromEnv(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "naon.toml")
+	var out bytes.Buffer
+	t.Setenv("NAON_PAGESERVER", "ps:64000=http://ps:9898")
+	t.Setenv("NAON_SAFEKEEPERS", "sk1:5454=http://sk1:7676, sk2:5454=http://sk2:7676,")
+	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); err != nil {
+		t.Fatalf("db list with env config: %v", err)
+	}
+	cp, err := controlplane.Load(config)
+	if err != nil {
+		t.Fatalf("config not written: %v", err)
+	}
+	cfg := cp.Config()
+	want := []controlplane.Service{{Addr: "sk1:5454", HTTP: "http://sk1:7676"}, {Addr: "sk2:5454", HTTP: "http://sk2:7676"}}
+	if cfg.Pageserver.Addr != "ps:64000" || cfg.Pageserver.HTTP != "http://ps:9898" || !slices.Equal(cfg.Safekeepers, want) {
+		t.Fatalf("config = %+v", cfg)
+	}
+
+	t.Setenv("NAON_PAGESERVER", "ps:1=http://elsewhere:1")
+	if err := run(context.Background(), []string{"-config", config, "db", "list"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if cp, _ := controlplane.Load(config); cp.Config().Pageserver.Addr != "ps:64000" {
+		t.Fatal("existing config was overwritten from env")
+	}
+
+	for name, env := range map[string][2]string{
+		"bad pageserver": {"nonsense", "sk:1=http://sk:2"},
+		"bad safekeeper": {"ps:1=http://ps:2", "nonsense"},
+		"no safekeepers": {"ps:1=http://ps:2", ""},
+	} {
+		t.Setenv("NAON_PAGESERVER", env[0])
+		t.Setenv("NAON_SAFEKEEPERS", env[1])
+		fresh := filepath.Join(t.TempDir(), "naon.toml")
+		if err := run(context.Background(), []string{"-config", fresh, "db", "list"}, nil, &out); err == nil {
+			t.Fatalf("%s: config created", name)
+		}
+	}
+}
+
 func TestRunUsage(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "naon.toml")
 	var out bytes.Buffer

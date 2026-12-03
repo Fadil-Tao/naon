@@ -1,0 +1,6 @@
+.git
+.naon
+*.log
+*.test
+/naon
+/pageserver
