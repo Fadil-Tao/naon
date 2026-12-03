@@ -2,7 +2,10 @@ module github.com/Fadil-Tao/naon
 
 go 1.26.5
 
-require github.com/minio/minio-go/v7 v7.4.1
+require (
+	github.com/BurntSushi/toml v1.6.0
+	github.com/minio/minio-go/v7 v7.4.1
+)
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
