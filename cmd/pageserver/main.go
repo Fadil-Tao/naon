@@ -64,8 +64,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	tcfg := timeline.DefaultConfig()
+	tcfg.GCHorizon, tcfg.GCPeriod = cfg.GCHorizon, cfg.GCPeriod
 	manager, err := tenantmanager.Open(ctx, *workdir, tenantmanager.Config{
-		Timeline:     timeline.DefaultConfig(),
+		Timeline:     tcfg,
 		Dependencies: dependencies,
 		Receiver:     walreceiver.DefaultConfig(safekeepers),
 	})

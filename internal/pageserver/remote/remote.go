@@ -17,6 +17,7 @@ type Storage interface {
 	Put(ctx context.Context, remotePath string, data []byte) error
 	Get(ctx context.Context, remotePath string) ([]byte, error)
 	List(ctx context.Context, remoteDir string) ([]string, error)
+	Delete(ctx context.Context, remotePath string) error
 }
 
 func TimelinesPath(tenant ids.TenantID) string {

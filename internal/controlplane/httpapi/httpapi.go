@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"slices"
@@ -40,6 +41,7 @@ type BranchInfo struct {
 	Parent   string `json:"parent,omitempty"`
 	Timeline string `json:"timeline"`
 	Lsn      string `json:"lsn"`
+	Deleting bool   `json:"deleting,omitempty"`
 }
 
 type BranchStatus struct {
@@ -47,6 +49,7 @@ type BranchStatus struct {
 	Parent              string `json:"parent,omitempty"`
 	Timeline            string `json:"timeline"`
 	BranchLsn           string `json:"branch_lsn"`
+	Deleting            bool   `json:"deleting,omitempty"`
 	LastRecordLsn       string `json:"last_record_lsn,omitempty"`
 	DiskConsistentLsn   string `json:"disk_consistent_lsn,omitempty"`
 	RemoteConsistentLsn string `json:"remote_consistent_lsn,omitempty"`
@@ -54,6 +57,15 @@ type BranchStatus struct {
 	SafekeepersUp       int    `json:"safekeepers_up"`
 	Safekeepers         int    `json:"safekeepers"`
 	Error               string `json:"error,omitempty"`
+}
+
+type GCRequest struct {
+	Horizon *uint64 `json:"horizon,omitempty"`
+}
+
+type GCResponse struct {
+	Cutoff  string   `json:"cutoff"`
+	Removed []string `json:"removed"`
 }
 
 type Statement struct {
@@ -124,7 +136,7 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 		out := []BranchStatus{}
 		for _, st := range sts {
 			bs := BranchStatus{
-				Name: st.Name, Parent: st.Parent, Timeline: st.Timeline, BranchLsn: st.BranchLsn,
+				Name: st.Name, Parent: st.Parent, Timeline: st.Timeline, BranchLsn: st.BranchLsn, Deleting: st.Deleting,
 				LastRecordLsn: st.LastRecordLsn, DiskConsistentLsn: st.DiskConsistentLsn, RemoteConsistentLsn: st.RemoteConsistentLsn,
 				CommitLsn: st.CommitLsn, SafekeepersUp: st.SafekeepersUp, Safekeepers: len(cp.Config().Safekeepers),
 			}
@@ -158,6 +170,27 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 			return
 		}
 		httputils.Reply(w, http.StatusCreated, BranchInfo{Name: req.Name, Parent: b.Parent, Timeline: b.Timeline, Lsn: b.Lsn})
+	})
+	mux.HandleFunc("DELETE /v1/databases/{db}/branches/{branch}", func(w http.ResponseWriter, r *http.Request) {
+		db, branch := r.PathValue("db"), r.PathValue("branch")
+		if err := cp.DeleteBranch(r.Context(), db, branch, func() { computes.Drop(db, branch) }); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
+	})
+	mux.HandleFunc("POST /v1/databases/{db}/branches/{branch}/gc", func(w http.ResponseWriter, r *http.Request) {
+		var req GCRequest
+		if err := decode(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			fail(w, err)
+			return
+		}
+		res, err := cp.GC(r.Context(), r.PathValue("db"), r.PathValue("branch"), req.Horizon)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, GCResponse{Cutoff: res.Cutoff, Removed: res.Removed})
 	})
 	mux.HandleFunc("POST /v1/databases/{db}/branches/{branch}/query", func(w http.ResponseWriter, r *http.Request) {
 		var req Statement
@@ -196,7 +229,7 @@ func databaseInfo(name string, d controlplane.Database) DatabaseInfo {
 	info := DatabaseInfo{Name: name, Tenant: d.Tenant, Branches: []BranchInfo{}}
 	for _, b := range slices.Sorted(maps.Keys(d.Branches)) {
 		br := d.Branches[b]
-		info.Branches = append(info.Branches, BranchInfo{Name: b, Parent: br.Parent, Timeline: br.Timeline, Lsn: br.Lsn})
+		info.Branches = append(info.Branches, BranchInfo{Name: b, Parent: br.Parent, Timeline: br.Timeline, Lsn: br.Lsn, Deleting: br.Deleting})
 	}
 	return info
 }
@@ -329,9 +362,9 @@ func fail(w http.ResponseWriter, err error) {
 		code = http.StatusServiceUnavailable
 	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
 		code = http.StatusNotFound
-	case errors.Is(err, controlplane.ErrExists):
+	case errors.Is(err, controlplane.ErrExists), errors.Is(err, controlplane.ErrHasChildren):
 		code = http.StatusConflict
-	case errors.Is(err, errBadRequest), errors.Is(err, errSQL),
+	case errors.Is(err, errBadRequest), errors.Is(err, errSQL), errors.Is(err, controlplane.ErrMainBranch),
 		errors.Is(err, controlplane.ErrBadName), errors.Is(err, controlplane.ErrUnaligned):
 		code = http.StatusBadRequest
 	case errors.Is(err, controlplane.ErrService):

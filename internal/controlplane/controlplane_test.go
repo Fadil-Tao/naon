@@ -456,3 +456,114 @@ func TestComputesReopenBrokenWriter(t *testing.T) {
 		t.Fatalf("Writer after Close: %v, want ErrClosed", err)
 	}
 }
+
+func TestDeleteBranch(t *testing.T) {
+	c := newCluster(t)
+	cp := c.controlPlane(t)
+	ctx := context.Background()
+	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	s := writer(t, cp, "shop", "main")
+	exec(t, s, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	s.Close()
+	for _, b := range [][2]string{{"dev", "main"}, {"feature", "dev"}} {
+		if _, err := cp.Branch(ctx, "shop", b[0], b[1], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noop := func() {}
+	if err := cp.DeleteBranch(ctx, "shop", "main", noop); !errors.Is(err, ErrMainBranch) {
+		t.Fatalf("delete main: %v, want ErrMainBranch", err)
+	}
+	if err := cp.DeleteBranch(ctx, "shop", "dev", noop); !errors.Is(err, ErrHasChildren) || !strings.Contains(err.Error(), "feature") {
+		t.Fatalf("delete parent: %v, want ErrHasChildren naming feature", err)
+	}
+	if err := cp.DeleteBranch(ctx, "shop", "nope", noop); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("delete unknown: %v, want ErrNoBranch", err)
+	}
+
+	computes := NewComputes(cp)
+	t.Cleanup(func() { computes.Close() })
+	fs, err := computes.Writer("shop", "feature")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant, tl, _, _ := cp.state.resolve("shop", "feature")
+	released := false
+	if err := cp.DeleteBranch(ctx, "shop", "feature", func() { released = true; computes.Drop("shop", "feature") }); err != nil {
+		t.Fatal(err)
+	}
+	if !released {
+		t.Fatal("compute was not released")
+	}
+	if _, err := fs.DB.Exec("INSERT INTO t VALUES (2)"); err == nil {
+		t.Fatal("dropped compute still writes")
+	}
+	if _, ok := cp.Databases()["shop"].Branches["feature"]; ok {
+		t.Fatal("feature still in state")
+	}
+	if _, err := cp.timelineInfo(ctx, tenant, tl); !errors.Is(err, ErrService) {
+		t.Fatalf("pageserver timeline after delete: %v, want a 404", err)
+	}
+	if _, up := cp.commitLsn(ctx, tenant, tl); up != 0 {
+		t.Fatalf("%d safekeepers still have the timeline", up)
+	}
+	if err := cp.DeleteBranch(ctx, "shop", "dev", noop); err != nil {
+		t.Fatalf("delete dev once childless: %v", err)
+	}
+
+	if _, err := cp.Branch(ctx, "shop", "tmp", "main", 0); err != nil {
+		t.Fatal(err)
+	}
+	c.Safekeepers[1].Down.Store(true)
+	if err := cp.DeleteBranch(ctx, "shop", "tmp", noop); !errors.Is(err, ErrService) {
+		t.Fatalf("delete with a safekeeper down: %v, want ErrService", err)
+	}
+	reloaded, err := Open(cp.dir, cp.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Databases()["shop"].Branches["tmp"].Deleting {
+		t.Fatal("half-deleted branch not marked deleting on disk")
+	}
+	if _, err := reloaded.OpenWriter("shop", "tmp"); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("writer on a deleting branch: %v, want ErrNoBranch", err)
+	}
+	if _, err := reloaded.Branch(ctx, "shop", "tmp", "main", 0); !errors.Is(err, ErrExists) {
+		t.Fatalf("recreate a deleting branch: %v, want ErrExists", err)
+	}
+	if _, err := reloaded.Branch(ctx, "shop", "child", "tmp", 0); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("branch from a deleting branch: %v, want ErrNoBranch", err)
+	}
+	if sts, _ := reloaded.Status(ctx, "shop"); len(sts) != 2 || !sts[1].Deleting {
+		t.Fatalf("status = %+v, want main and tmp (deleting)", sts)
+	}
+	c.Safekeepers[1].Down.Store(false)
+	if err := reloaded.DeleteBranch(ctx, "shop", "tmp", noop); err != nil {
+		t.Fatalf("resume delete: %v", err)
+	}
+	if got := slices.Collect(maps.Keys(reloaded.Databases()["shop"].Branches)); !slices.Equal(got, []string{"main"}) {
+		t.Fatalf("branches = %v, want [main]", got)
+	}
+	main := writer(t, reloaded, "shop", "main")
+	if got := ints(t, main, "SELECT x FROM t"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("main after deletes = %v, want [1]", got)
+	}
+}
+
+func TestGCPassthrough(t *testing.T) {
+	cp := newCluster(t).controlPlane(t)
+	ctx := context.Background()
+	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	zero := uint64(0)
+	res, err := cp.GC(ctx, "shop", "main", &zero)
+	if err != nil || res.Cutoff == "" || res.Removed == nil {
+		t.Fatalf("gc = %+v, %v", res, err)
+	}
+	if _, err := cp.GC(ctx, "shop", "nope", nil); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("gc unknown branch: %v, want ErrNoBranch", err)
+	}
+}

@@ -21,9 +21,11 @@ import (
 )
 
 var (
-	ErrExists    = errors.New("controlplane: already exists")
-	ErrUnaligned = errors.New("controlplane: branch LSN must be 8-byte aligned")
-	ErrService   = errors.New("controlplane: service call failed")
+	ErrExists      = errors.New("controlplane: already exists")
+	ErrUnaligned   = errors.New("controlplane: branch LSN must be 8-byte aligned")
+	ErrService     = errors.New("controlplane: service call failed")
+	ErrMainBranch  = errors.New("controlplane: main can't be deleted, drop the database instead")
+	ErrHasChildren = errors.New("controlplane: branch has child branches")
 )
 
 type ControlPlane struct {
@@ -64,7 +66,14 @@ func (c *ControlPlane) save() error {
 func (c *ControlPlane) lookup(db, branch string) (ids.TenantID, ids.TimelineID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tenant, tl, _, err := c.state.resolve(db, branch)
+	return c.live(db, branch)
+}
+
+func (c *ControlPlane) live(db, branch string) (ids.TenantID, ids.TimelineID, error) {
+	tenant, tl, b, err := c.state.resolve(db, branch)
+	if err == nil && b.Deleting {
+		err = fmt.Errorf("%w: %s/%s is being deleted", ErrNoBranch, db, branch)
+	}
 	return tenant, tl, err
 }
 
@@ -116,11 +125,14 @@ func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tenant, parent, _, err := c.state.resolve(db, from)
+	tenant, parent, err := c.live(db, from)
 	if err != nil {
 		return Branch{}, err
 	}
 	b, existed := c.state.Databases[db].Branches[name]
+	if existed && b.Deleting {
+		return Branch{}, fmt.Errorf("%w: branch %s/%s is being deleted, finish the delete first", ErrExists, db, name)
+	}
 	if existed && b.Parent != from {
 		return Branch{}, fmt.Errorf("%w: branch %s/%s comes from %q", ErrExists, db, name, b.Parent)
 	}
@@ -167,11 +179,62 @@ func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn
 	return b, nil
 }
 
+func (c *ControlPlane) DeleteBranch(ctx context.Context, db, name string, release func()) error {
+	c.mu.Lock()
+	tenant, tl, b, err := c.state.resolve(db, name)
+	if err == nil && name == DefaultBranch {
+		err = ErrMainBranch
+	}
+	if err == nil {
+		for _, child := range slices.Sorted(maps.Keys(c.state.Databases[db].Branches)) {
+			if c.state.Databases[db].Branches[child].Parent == name {
+				err = fmt.Errorf("%w: %s/%s is the parent of %s", ErrHasChildren, db, name, child)
+				break
+			}
+		}
+	}
+	if err == nil && !b.Deleting {
+		b.Deleting = true
+		c.state.Databases[db].Branches[name] = b
+		err = c.save()
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	release()
+	if err := c.delete(ctx, timelineURL(c.cfg.Pageserver.HTTP, tenant, tl)); err != nil {
+		return err
+	}
+	for _, sk := range c.cfg.Safekeepers {
+		if err := c.delete(ctx, timelineURL(sk.HTTP, tenant, tl)); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.state.Databases[db].Branches, name)
+	return c.save()
+}
+
+func (c *ControlPlane) GC(ctx context.Context, db, branch string, horizon *uint64) (pshttp.GCResponse, error) {
+	tenant, tl, err := c.lookup(db, branch)
+	if err != nil {
+		return pshttp.GCResponse{}, err
+	}
+	var out pshttp.GCResponse
+	err = c.call(ctx, http.MethodPost, timelineURL(c.cfg.Pageserver.HTTP, tenant, tl)+"/do_gc", pshttp.GCRequest{Horizon: horizon}, &out)
+	return out, err
+}
+
 type BranchStatus struct {
 	Name                string
 	Parent              string
 	Timeline            string
 	BranchLsn           string
+	Deleting            bool
 	LastRecordLsn       string
 	DiskConsistentLsn   string
 	RemoteConsistentLsn string
@@ -199,7 +262,7 @@ func (c *ControlPlane) Status(ctx context.Context, db string) ([]BranchStatus, e
 			c.mu.Unlock()
 			return nil, err
 		}
-		targets = append(targets, target{tenant, tl, BranchStatus{Name: name, Parent: b.Parent, Timeline: b.Timeline, BranchLsn: b.Lsn}})
+		targets = append(targets, target{tenant, tl, BranchStatus{Name: name, Parent: b.Parent, Timeline: b.Timeline, BranchLsn: b.Lsn, Deleting: b.Deleting}})
 	}
 	c.mu.Unlock()
 
@@ -283,6 +346,37 @@ func (c *ControlPlane) post(ctx context.Context, url string, body any) (bool, er
 		return true, nil
 	}
 	return false, failure(resp, url)
+}
+
+func (c *ControlPlane) delete(ctx context.Context, url string) error {
+	resp, err := c.do(ctx, http.MethodDelete, url, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return failure(resp, url)
+}
+
+func (c *ControlPlane) call(ctx context.Context, method, url string, body, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	resp, err := c.do(ctx, method, url, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return failure(resp, url)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrService, url, err)
+	}
+	return nil
 }
 
 func (c *ControlPlane) get(ctx context.Context, url string, out any) error {

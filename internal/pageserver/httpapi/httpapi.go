@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/Fadil-Tao/naon/internal/httputils"
@@ -33,6 +34,15 @@ type TimelineInfo struct {
 	LastRecordLsn       string `json:"last_record_lsn"`
 	DiskConsistentLsn   string `json:"disk_consistent_lsn"`
 	RemoteConsistentLsn string `json:"remote_consistent_lsn"`
+}
+
+type GCRequest struct {
+	Horizon *uint64 `json:"gc_horizon,omitempty"`
+}
+
+type GCResponse struct {
+	Cutoff  string   `json:"cutoff"`
+	Removed []string `json:"removed"`
 }
 
 var errBadRequest = errors.New("bad request")
@@ -75,6 +85,59 @@ func Handler(manager *tenantmanager.Manager) http.Handler {
 			return
 		}
 		httputils.Reply(w, http.StatusCreated, info(tid, tl))
+	})
+	mux.HandleFunc("DELETE /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
+		tid, err := tenantID(r)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		id, err := ids.ParseTimelineID(r.PathValue("timeline"))
+		if err != nil {
+			fail(w, bad(err))
+			return
+		}
+		if err := manager.DeleteTimeline(r.Context(), tid, id); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
+	})
+	mux.HandleFunc("POST /v1/tenant/{tenant}/timeline/{timeline}/do_gc", func(w http.ResponseWriter, r *http.Request) {
+		tid, err := tenantID(r)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		id, err := ids.ParseTimelineID(r.PathValue("timeline"))
+		if err != nil {
+			fail(w, bad(err))
+			return
+		}
+		var req GCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			fail(w, bad(err))
+			return
+		}
+		tl, ok := manager.Timeline(tid, id)
+		if !ok {
+			fail(w, fmt.Errorf("%w: %s/%s", tenant.ErrNotFound, tid, id))
+			return
+		}
+		horizon := tl.GCHorizon()
+		if req.Horizon != nil {
+			horizon = *req.Horizon
+		}
+		res, err := tl.GC(r.Context(), horizon)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		resp := GCResponse{Cutoff: res.Cutoff.String(), Removed: []string{}}
+		for _, d := range res.Removed {
+			resp.Removed = append(resp.Removed, d.FileName())
+		}
+		httputils.Reply(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("GET /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
 		tid, err := tenantID(r)
@@ -163,7 +226,7 @@ func fail(w http.ResponseWriter, err error) {
 		code = http.StatusBadRequest
 	case errors.Is(err, tenantmanager.ErrNotFound), errors.Is(err, tenant.ErrNotFound):
 		code = http.StatusNotFound
-	case errors.Is(err, tenantmanager.ErrExists), errors.Is(err, tenant.ErrExists), errors.Is(err, tenant.ErrRootExists):
+	case errors.Is(err, tenantmanager.ErrExists), errors.Is(err, tenant.ErrExists), errors.Is(err, tenant.ErrRootExists), errors.Is(err, tenant.ErrHasChildren):
 		code = http.StatusConflict
 	case errors.Is(err, tenantmanager.ErrStopped), errors.Is(err, tenant.ErrStopped):
 		code = http.StatusServiceUnavailable

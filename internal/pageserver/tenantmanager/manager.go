@@ -39,9 +39,20 @@ type Manager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu      sync.RWMutex
-	tenants map[ids.TenantID]*tenant.Tenant
-	stopped bool
+	mu        sync.RWMutex
+	tenants   map[ids.TenantID]*tenant.Tenant
+	receivers map[receiverKey]receiver
+	stopped   bool
+}
+
+type receiverKey struct {
+	tenant   ids.TenantID
+	timeline ids.TimelineID
+}
+
+type receiver struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func Open(ctx context.Context, dir string, cfg Config) (*Manager, error) {
@@ -54,7 +65,7 @@ func Open(ctx context.Context, dir string, cfg Config) (*Manager, error) {
 		return nil, fmt.Errorf("tenantmanager: list %s: %w", root, err)
 	}
 	rctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{root: root, cfg: cfg, ctx: rctx, cancel: cancel, tenants: make(map[ids.TenantID]*tenant.Tenant)}
+	m := &Manager{root: root, cfg: cfg, ctx: rctx, cancel: cancel, tenants: make(map[ids.TenantID]*tenant.Tenant), receivers: make(map[receiverKey]receiver)}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -92,11 +103,34 @@ func (m *Manager) activateAll(t *tenant.Tenant) {
 
 func (m *Manager) activate(tenantID ids.TenantID, tl *timeline.Timeline) {
 	r := walreceiver.New(tenantID, tl.ID(), tl, m.cfg.Receiver)
+	ctx, cancel := context.WithCancel(m.ctx)
+	rec := receiver{cancel: cancel, done: make(chan struct{})}
+	m.receivers[receiverKey{tenantID, tl.ID()}] = rec
 	m.wg.Go(func() {
-		if err := r.Run(m.ctx); err != nil && !errors.Is(err, context.Canceled) {
+		defer close(rec.done)
+		if err := r.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("tenantmanager: receiver %s/%s stopped: %v", tenantID, tl.ID(), err)
 		}
 	})
+}
+
+func (m *Manager) DeleteTimeline(ctx context.Context, tenantID ids.TenantID, id ids.TimelineID) error {
+	t, err := m.Tenant(tenantID)
+	if err != nil {
+		return err
+	}
+	if _, ok := t.Timeline(id); !ok {
+		return fmt.Errorf("%w: %s", tenant.ErrNotFound, id)
+	}
+	m.mu.Lock()
+	rec, ok := m.receivers[receiverKey{tenantID, id}]
+	delete(m.receivers, receiverKey{tenantID, id})
+	m.mu.Unlock()
+	if ok {
+		rec.cancel()
+		<-rec.done
+	}
+	return t.DeleteTimeline(ctx, id)
 }
 
 func (m *Manager) CreateTenant(ctx context.Context, id ids.TenantID) (*tenant.Tenant, error) {

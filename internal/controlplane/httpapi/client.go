@@ -57,6 +57,17 @@ func (c *Client) CreateBranch(ctx context.Context, db string, req CreateBranchRe
 	return out, err
 }
 
+func (c *Client) DeleteBranch(ctx context.Context, db, branch string) error {
+	var out struct{}
+	return c.do(ctx, http.MethodDelete, c.BranchURL(db, branch), nil, &out)
+}
+
+func (c *Client) GC(ctx context.Context, db, branch string, horizon *uint64) (GCResponse, error) {
+	var out GCResponse
+	err := c.do(ctx, http.MethodPost, c.BranchURL(db, branch)+"/gc", GCRequest{Horizon: horizon}, &out)
+	return out, err
+}
+
 func (c *Client) Query(ctx context.Context, db, branch, at string, st Statement) (QueryResponse, error) {
 	var out QueryResponse
 	err := c.do(ctx, http.MethodPost, c.BranchURL(db, branch)+"/query"+atQuery(at), st, &out)

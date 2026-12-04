@@ -267,3 +267,41 @@ func TestComputeRestartsAfterFencing(t *testing.T) {
 		t.Fatalf("rows = %v, want [1 3]", got)
 	}
 }
+
+func TestDeleteBranchAndGC(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.create(t, "shop")
+	f.query(t, "shop", "main", "", "CREATE TABLE t(x)")
+	for _, b := range []CreateBranchRequest{{Name: "dev"}, {Name: "feature", From: "dev"}} {
+		if _, err := f.client.CreateBranch(ctx, "shop", b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.query(t, "shop", "feature", "", "INSERT INTO t VALUES (1)")
+
+	for name, want := range map[string]int{"main": http.StatusBadRequest, "dev": http.StatusConflict, "nope": http.StatusNotFound} {
+		if err := f.client.DeleteBranch(ctx, "shop", name); status(err) != want {
+			t.Fatalf("delete %s: %v, want %d", name, err, want)
+		}
+	}
+	if err := f.client.DeleteBranch(ctx, "shop", "feature"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.client.Query(ctx, "shop", "feature", "", Statement{SQL: "SELECT 1"}); status(err) != http.StatusNotFound {
+		t.Fatalf("query a deleted branch: %v, want 404", err)
+	}
+	list, err := f.client.Databases(ctx)
+	if err != nil || len(list[0].Branches) != 2 {
+		t.Fatalf("branches after delete = %+v, %v", list, err)
+	}
+
+	zero := uint64(0)
+	res, err := f.client.GC(ctx, "shop", "main", &zero)
+	if err != nil || res.Cutoff == "" || res.Removed == nil {
+		t.Fatalf("gc = %+v, %v", res, err)
+	}
+	if _, err := f.client.GC(ctx, "shop", "feature", nil); status(err) != http.StatusNotFound {
+		t.Fatalf("gc a deleted branch: %v, want 404", err)
+	}
+}

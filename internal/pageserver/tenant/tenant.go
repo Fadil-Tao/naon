@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	timelinesDir = "timelines"
-	uninitSuffix = ".uninit"
+	timelinesDir  = "timelines"
+	uninitSuffix  = ".uninit"
+	deletedSuffix = ".deleted"
 )
 
 var (
@@ -29,6 +31,7 @@ var (
 	ErrStopped       = errors.New("tenant: stopped")
 	ErrMissingParent = errors.New("tenant: timeline's ancestor is missing")
 	ErrAncestorCycle = errors.New("tenant: ancestors form a cycle")
+	ErrHasChildren   = errors.New("tenant: timeline has child branches")
 )
 
 type Tenant struct {
@@ -78,7 +81,7 @@ func (t *Tenant) loadAll() error {
 		if !e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(e.Name(), uninitSuffix) {
+		if strings.HasSuffix(e.Name(), uninitSuffix) || strings.HasSuffix(e.Name(), deletedSuffix) {
 			if err := os.RemoveAll(filepath.Join(tlDir, e.Name())); err != nil {
 				return err
 			}
@@ -223,6 +226,59 @@ func (t *Tenant) install(id ids.TimelineID, meta timeline.Metadata, parent *time
 	t.timelines[id] = tl
 	t.order = append(t.order, id)
 	return tl, nil
+}
+
+func (t *Tenant) DeleteTimeline(ctx context.Context, id ids.TimelineID) error {
+	t.mu.Lock()
+	tl, ok := t.timelines[id]
+	if !ok {
+		t.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	for _, other := range t.timelines {
+		if other.Ancestor() == tl {
+			t.mu.Unlock()
+			return fmt.Errorf("%w: %s is the parent of %s", ErrHasChildren, id, other.ID())
+		}
+	}
+	delete(t.timelines, id)
+	t.order = slices.DeleteFunc(t.order, func(o ids.TimelineID) bool { return o == id })
+	t.mu.Unlock()
+
+	tl.Stop()
+	if p := tl.Ancestor(); p != nil {
+		p.RemoveRetainLsn(tl.AncestorLsn())
+	}
+	if st := t.dependencies.Remote; st != nil {
+		if err := deleteRemote(ctx, st, remote.TimelinePath(t.id, id)); err != nil {
+			return err
+		}
+	}
+	final := t.timelinePath(id)
+	gone := final + deletedSuffix
+	if err := os.Rename(final, gone); err != nil {
+		return fmt.Errorf("tenant: delete %s: %w", id, err)
+	}
+	if err := iox.SyncDir(filepath.Dir(final)); err != nil {
+		return err
+	}
+	return os.RemoveAll(gone)
+}
+
+func deleteRemote(ctx context.Context, st remote.Storage, base string) error {
+	if err := st.Delete(ctx, base+"/"+remote.IndexPartName); err != nil {
+		return err
+	}
+	names, err := st.List(ctx, base)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := st.Delete(ctx, base+"/"+name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *Tenant) Stop() {

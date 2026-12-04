@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/remote"
 	"github.com/Fadil-Tao/naon/internal/pageserver/tenant"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
@@ -121,6 +122,13 @@ func (s *memStorage) Get(_ context.Context, remotePath string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s", remote.ErrNotFound, remotePath)
 	}
 	return slices.Clone(data), nil
+}
+
+func (s *memStorage) Delete(_ context.Context, remotePath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.files, strings.Trim(remotePath, "/"))
+	return nil
 }
 
 func (s *memStorage) List(_ context.Context, remoteDir string) ([]string, error) {
@@ -397,4 +405,99 @@ func TestShutdownUploadsAndCreateAttaches(t *testing.T) {
 		t.Fatalf("attached LastRecordLsn = %s, want 0/100", tl.LastRecordLsn())
 	}
 	sk.waitPolled(t, tid, id)
+}
+
+func (s *memStorage) keys(prefix string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k := range s.files {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func TestDeleteTimeline(t *testing.T) {
+	dir := t.TempDir()
+	sk, st := newFakeSafekeeper(t), newMemStorage()
+	m := open(t, dir, testConfig(sk, st))
+	ctx := context.Background()
+	tid := ids.NewTenantID()
+	if _, err := m.CreateTenant(ctx, tid); err != nil {
+		t.Fatal(err)
+	}
+	rootID, childID := ids.NewTimelineID(), ids.NewTimelineID()
+	root, err := m.CreateTimeline(tid, rootID, 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := m.Branch(ctx, tid, childID, rootID, 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.UploadAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	childRemote := remote.TimelinePath(tid, childID) + "/"
+	if len(st.keys(childRemote)) == 0 {
+		t.Fatal("child has nothing in remote storage before delete")
+	}
+	if got := root.RetainLsns(); !slices.Equal(got, []lsn.Lsn{0x100}) {
+		t.Fatalf("root retain = %v, want [0/100]", got)
+	}
+	sk.waitPolled(t, tid, childID)
+
+	if err := m.DeleteTimeline(ctx, tid, rootID); !errors.Is(err, tenant.ErrHasChildren) {
+		t.Fatalf("delete parent with a child: %v, want ErrHasChildren", err)
+	}
+	if err := m.DeleteTimeline(ctx, tid, childID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Timeline(tid, childID); ok {
+		t.Fatal("child still loaded")
+	}
+	if len(root.RetainLsns()) != 0 {
+		t.Fatalf("root still retains %v", root.RetainLsns())
+	}
+	if keys := st.keys(childRemote); len(keys) != 0 {
+		t.Fatalf("remote objects left: %v", keys)
+	}
+	childDir := filepath.Join(dir, tenantsDir, tid.String(), "timelines", childID.String())
+	if _, err := os.Stat(childDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("child dir still there: %v", err)
+	}
+	polled := sk.count(tid, childID)
+	time.Sleep(100 * time.Millisecond)
+	if sk.count(tid, childID) != polled {
+		t.Fatal("receiver for the deleted timeline still polls")
+	}
+	if err := m.DeleteTimeline(ctx, tid, childID); !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("second delete: %v, want ErrNotFound", err)
+	}
+	if err := m.DeleteTimeline(ctx, ids.NewTenantID(), childID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete in unknown tenant: %v, want ErrNotFound", err)
+	}
+
+	leftover := filepath.Join(dir, tenantsDir, tid.String(), "timelines", ids.NewTimelineID().String()+".deleted")
+	if err := os.MkdirAll(leftover, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m = open(t, dir, testConfig(sk, st))
+	if _, ok := m.Timeline(tid, childID); ok {
+		t.Fatal("deleted child came back after reopen")
+	}
+	if _, ok := m.Timeline(tid, rootID); !ok {
+		t.Fatal("root missing after reopen")
+	}
+	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leftover .deleted dir not cleaned: %v", err)
+	}
+	if err := m.DeleteTimeline(ctx, tid, rootID); err != nil {
+		t.Fatalf("delete root once childless: %v", err)
+	}
 }

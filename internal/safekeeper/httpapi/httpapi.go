@@ -62,6 +62,18 @@ func Handler(s *server.Server) http.Handler {
 		}
 		status(w, s, tenant, tl, http.StatusCreated)
 	})
+	mux.HandleFunc("DELETE /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
+		tenant, tl, err := pathIDs(r)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if err := s.DeleteTimeline(tenant, tl); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
+	})
 	mux.HandleFunc("GET /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
 		tenant, tl, err := pathIDs(r)
 		if err != nil {

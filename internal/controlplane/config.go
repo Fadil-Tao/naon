@@ -39,6 +39,7 @@ type Branch struct {
 	Timeline string `toml:"timeline"`
 	Parent   string `toml:"parent,omitempty"`
 	Lsn      string `toml:"lsn"`
+	Deleting bool   `toml:"deleting,omitempty"`
 }
 
 type Database struct {

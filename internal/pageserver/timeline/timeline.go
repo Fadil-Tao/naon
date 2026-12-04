@@ -24,6 +24,9 @@ type Config struct {
 	ImageCreationThreshold int
 	ImageTargetSize        uint64
 	BackgroundPeriod       time.Duration
+	GCHorizon              uint64
+	GCPeriod               time.Duration
+	GCGracePeriod          time.Duration
 
 	failpoint    func(name string) error
 	noBackground bool
@@ -38,6 +41,9 @@ func DefaultConfig() Config {
 		ImageCreationThreshold: 3,
 		ImageTargetSize:        128 << 20,
 		BackgroundPeriod:       20 * time.Second,
+		GCHorizon:              64 << 20,
+		GCPeriod:               time.Hour,
+		GCGracePeriod:          time.Minute,
 	}
 }
 
@@ -96,6 +102,10 @@ type Timeline struct {
 	uploadCh      chan struct{}
 	upDone        chan struct{}
 	remoteLayers  map[string]remote.LayerInfo
+
+	remoteCutoff    lsn.Lsn
+	pendingDeleteMu sync.Mutex
+	pendingDeletes  []string
 	remoteIndexed bool
 	remoteLsn     atomic.Uint64
 	syncReq       atomic.Uint64

@@ -14,10 +14,20 @@ func (t *Timeline) backgroundLoop() {
 		defer ticker.Stop()
 		tick = ticker.C
 	}
+	var gcTick <-chan time.Time
+	if t.cfg.GCHorizon > 0 && t.cfg.GCPeriod > 0 {
+		ticker := time.NewTicker(t.cfg.GCPeriod)
+		defer ticker.Stop()
+		gcTick = ticker.C
+	}
 	for {
 		select {
 		case <-t.stopCh:
 			return
+		case <-gcTick:
+			if _, err := t.GC(t.bgCtx, t.cfg.GCHorizon); err != nil {
+				t.reportBackground(err)
+			}
 		case now := <-tick:
 			if _, err := t.FreezeIfStale(now); err != nil {
 				t.reportBackground(err)

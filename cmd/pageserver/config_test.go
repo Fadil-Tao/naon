@@ -26,7 +26,8 @@ func TestLoadConfigMissingFileUsesDefaults(t *testing.T) {
 	if !reflect.DeepEqual(cfg, defaultConfig()) {
 		t.Fatalf("config = %+v, want defaults %+v", cfg, defaultConfig())
 	}
-	want := Config{ListenPgAddr: "127.0.0.1:64000", ListenHTTPAddr: "127.0.0.1:9898", WaitLsnTimeout: 30 * time.Second, ShutdownTimeout: 60 * time.Second}
+	want := Config{ListenPgAddr: "127.0.0.1:64000", ListenHTTPAddr: "127.0.0.1:9898", WaitLsnTimeout: 30 * time.Second, ShutdownTimeout: 60 * time.Second,
+		GCHorizon: 64 << 20, GCPeriod: time.Hour}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("defaults = %+v, want %+v", cfg, want)
 	}
@@ -36,6 +37,8 @@ func TestLoadConfigFull(t *testing.T) {
 	path := writeConfig(t, `
 listen_pg_addr = "0.0.0.0:7000"
 wait_lsn_timeout = "5s"
+gc_horizon = 0
+gc_period = "10m"
 safekeepers = [
   { addr = "sk1:5454", http = "http://sk1:7676" },
   { addr = "sk2:5454", http = "http://sk2:7676" },
@@ -51,6 +54,8 @@ remote_storage = { endpoint = "minio:9000", bucket_name = "naon", bucket_region 
 		ListenHTTPAddr:  "127.0.0.1:9898",
 		WaitLsnTimeout:  5 * time.Second,
 		ShutdownTimeout: 60 * time.Second,
+		GCHorizon:       0,
+		GCPeriod:        10 * time.Minute,
 		Safekeepers:     []Safekeeper{{Addr: "sk1:5454", HTTP: "http://sk1:7676"}, {Addr: "sk2:5454", HTTP: "http://sk2:7676"}},
 		RemoteStorage:   &RemoteStorage{Endpoint: "minio:9000", BucketName: "naon", BucketRegion: "eu", PrefixInBucket: "ps", UseSSL: true},
 	}

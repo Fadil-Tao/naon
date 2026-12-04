@@ -28,9 +28,11 @@ const usage = `usage: naon [-host url] <command>
 
   db create <name>
   db branch <name> <branch> [-from main] [-at lsn]
+  db branch <name> <branch> -delete
   db list
   db show <name>
   db url <name> [-branch main]
+  db gc <name> [-branch main] [-horizon bytes]
   db shell <name> [-branch main] [-at lsn]
   shell <url> [-at lsn]
 
@@ -80,6 +82,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return cmdShow(ctx, client, rest[2:], out)
 	case "url":
 		return cmdURL(*host, rest[2:], out)
+	case "gc":
+		return cmdGC(ctx, client, rest[2:], out)
 	case "shell":
 		return cmdShell(ctx, *host, rest[2:], in, out)
 	}
@@ -108,9 +112,19 @@ func cmdBranch(ctx context.Context, client *httpapi.Client, args []string, out i
 	fs.SetOutput(io.Discard)
 	from := fs.String("from", defaultBranch, "parent branch")
 	at := fs.String("at", "", "branch point LSN, default: parent's latest")
+	del := fs.Bool("delete", false, "delete the branch instead of creating it")
 	pos, err := positional(fs, args, 2)
 	if err != nil {
 		return err
+	}
+	if *del {
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		if err := client.DeleteBranch(ctx, pos[0], pos[1]); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "deleted branch %s of %s\n", pos[1], pos[0])
+		return nil
 	}
 	if err := checkLsn(*at); err != nil {
 		return err
@@ -140,9 +154,40 @@ func cmdList(ctx context.Context, client *httpapi.Client, args []string, out io.
 	for _, d := range dbs {
 		var branches []string
 		for _, b := range d.Branches {
-			branches = append(branches, b.Name)
+			name := b.Name
+			if b.Deleting {
+				name += " (deleting)"
+			}
+			branches = append(branches, name)
 		}
 		fmt.Fprintf(out, "%s\t%s\n", d.Name, strings.Join(branches, ", "))
+	}
+	return nil
+}
+
+func cmdGC(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	branch := fs.String("branch", defaultBranch, "branch")
+	horizon := fs.Int64("horizon", -1, "bytes of WAL history to keep, default: the pageserver's gc_horizon")
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	var h *uint64
+	if *horizon >= 0 {
+		v := uint64(*horizon)
+		h = &v
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	res, err := client.GC(ctx, pos[0], *branch, h)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "gc cutoff %s, removed %d layers\n", res.Cutoff, len(res.Removed))
+	for _, name := range res.Removed {
+		fmt.Fprintln(out, "  "+name)
 	}
 	return nil
 }
@@ -163,7 +208,11 @@ func cmdShow(ctx context.Context, client *httpapi.Client, args []string, out io.
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "BRANCH\tPARENT\tFROM\tLAST RECORD\tON DISK\tIN S3\tCOMMITTED\tSAFEKEEPERS")
 	for _, st := range sts {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", st.Name, dash(st.Parent), st.BranchLsn,
+		name := st.Name
+		if st.Deleting {
+			name += " (deleting)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", name, dash(st.Parent), st.BranchLsn,
 			dash(st.LastRecordLsn), dash(st.DiskConsistentLsn), dash(st.RemoteConsistentLsn), dash(st.CommitLsn),
 			st.SafekeepersUp, st.Safekeepers)
 	}

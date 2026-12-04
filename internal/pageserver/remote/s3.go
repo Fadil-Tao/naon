@@ -88,6 +88,13 @@ func (s *S3) Download(ctx context.Context, remotePath, localPath string) error {
 	return out.Commit()
 }
 
+func (s *S3) Delete(ctx context.Context, remotePath string) error {
+	if err := s.client.RemoveObject(ctx, s.bucket, s.key(remotePath), minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("remote: delete %s: %w", remotePath, err)
+	}
+	return nil
+}
+
 func (s *S3) Put(ctx context.Context, remotePath string, data []byte) error {
 	_, err := s.client.PutObject(ctx, s.bucket, s.key(remotePath), bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{})
 	if err != nil {

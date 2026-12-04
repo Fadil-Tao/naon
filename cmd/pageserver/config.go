@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
 )
 
 const configFileName = "pageserver.toml"
@@ -16,6 +18,8 @@ type Config struct {
 	ListenHTTPAddr  string         `toml:"listen_http_addr"`
 	WaitLsnTimeout  time.Duration  `toml:"wait_lsn_timeout"`
 	ShutdownTimeout time.Duration  `toml:"shutdown_timeout"`
+	GCHorizon       uint64         `toml:"gc_horizon"`
+	GCPeriod        time.Duration  `toml:"gc_period"`
 	Safekeepers     []Safekeeper   `toml:"safekeepers"`
 	RemoteStorage   *RemoteStorage `toml:"remote_storage"`
 }
@@ -39,6 +43,8 @@ func defaultConfig() Config {
 		ListenHTTPAddr:  "127.0.0.1:9898",
 		WaitLsnTimeout:  30 * time.Second,
 		ShutdownTimeout: 60 * time.Second,
+		GCHorizon:       timeline.DefaultConfig().GCHorizon,
+		GCPeriod:        timeline.DefaultConfig().GCPeriod,
 	}
 }
 

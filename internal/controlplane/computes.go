@@ -40,6 +40,17 @@ func (c *Computes) Writer(db, branch string) (*Session, error) {
 	return s, nil
 }
 
+func (c *Computes) Drop(db, branch string) {
+	key := db + "/" + branch
+	c.mu.Lock()
+	s, ok := c.sessions[key]
+	delete(c.sessions, key)
+	c.mu.Unlock()
+	if ok {
+		s.Close()
+	}
+}
+
 func (c *Computes) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

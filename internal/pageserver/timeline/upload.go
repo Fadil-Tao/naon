@@ -91,13 +91,34 @@ func (t *Timeline) syncRemote(ctx context.Context) error {
 			t.remoteIndexed = true
 			if m, err := DecodeMetadata(ip.Metadata); err == nil {
 				t.remoteLsn.Store(uint64(m.DiskConsistentLsn))
+				t.remoteCutoff = m.LatestGCCutoffLsn
 			}
 		}
 	}
 
+	t.pendingDeleteMu.Lock()
+	dels := t.pendingDeletes
+	t.pendingDeletes = nil
+	t.pendingDeleteMu.Unlock()
+	indexed := false
+	defer func() {
+		if !indexed && len(dels) > 0 {
+			t.pendingDeleteMu.Lock()
+			t.pendingDeletes = append(dels, t.pendingDeletes...)
+			t.pendingDeleteMu.Unlock()
+			t.remoteIndexed = false
+		}
+	}()
+
 	meta := t.savedMetadata()
 	dcl := meta.DiskConsistentLsn
 	changed := false
+	for _, name := range dels {
+		if _, ok := t.remoteLayers[name]; ok {
+			delete(t.remoteLayers, name)
+			changed = true
+		}
+	}
 	for _, e := range t.layers.Snapshot().Historic() {
 		if e.Desc.LsnRange.End-1 > dcl {
 			continue
@@ -120,7 +141,8 @@ func (t *Timeline) syncRemote(ctx context.Context) error {
 		t.remoteLayers[name] = remote.LayerInfo{FileSize: fi.Size()}
 		changed = true
 	}
-	if !changed && t.remoteIndexed && dcl == t.RemoteConsistentLsn() {
+	if !changed && t.remoteIndexed && dcl == t.RemoteConsistentLsn() && meta.LatestGCCutoffLsn == t.remoteCutoff {
+		indexed = true
 		return nil
 	}
 	ip := remote.IndexPart{Version: remote.IndexVersion, Layers: t.remoteLayers, Metadata: meta.Encode()}
@@ -133,5 +155,15 @@ func (t *Timeline) syncRemote(ctx context.Context) error {
 	}
 	t.remoteIndexed = true
 	t.remoteLsn.Store(uint64(dcl))
+	t.remoteCutoff = meta.LatestGCCutoffLsn
+	indexed = true
+	for i, name := range dels {
+		if err := st.Delete(ctx, base+"/"+name); err != nil {
+			t.pendingDeleteMu.Lock()
+			t.pendingDeletes = append(t.pendingDeletes, dels[i:]...)
+			t.pendingDeleteMu.Unlock()
+			return err
+		}
+	}
 	return nil
 }

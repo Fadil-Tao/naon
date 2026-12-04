@@ -244,3 +244,28 @@ func TestRunUsage(t *testing.T) {
 		t.Fatalf("list via NAON_HOST = %q, %v", out.String(), err)
 	}
 }
+
+func TestBranchDeleteAndGC(t *testing.T) {
+	host := server(t)
+	if _, err := naon(t, host, "", "db", "create", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := naon(t, host, "", "db", "branch", "shop", "dev"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := naon(t, host, "", "db", "branch", "shop", "dev", "-delete"); err != nil || out != "deleted branch dev of shop\n" {
+		t.Fatalf("delete = %q, %v", out, err)
+	}
+	if out, err := naon(t, host, "", "db", "list"); err != nil || out != "shop\tmain\n" {
+		t.Fatalf("list after delete = %q, %v", out, err)
+	}
+	if _, err := naon(t, host, "", "db", "branch", "shop", "main", "-delete"); err == nil || !strings.Contains(err.Error(), "drop the database") {
+		t.Fatalf("delete main: %v", err)
+	}
+	if out, err := naon(t, host, "", "db", "gc", "shop", "-horizon", "0"); err != nil || !strings.HasPrefix(out, "gc cutoff ") {
+		t.Fatalf("gc = %q, %v", out, err)
+	}
+	if _, err := naon(t, host, "", "db", "gc", "shop", "-branch", "dev"); err == nil || !strings.Contains(err.Error(), "unknown branch") {
+		t.Fatalf("gc deleted branch: %v", err)
+	}
+}

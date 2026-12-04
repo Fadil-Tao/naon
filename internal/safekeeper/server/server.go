@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -35,8 +36,9 @@ type key struct {
 }
 
 type timeline struct {
-	mu  sync.Mutex
-	acc *acceptor.Acceptor
+	mu      sync.Mutex
+	acc     *acceptor.Acceptor
+	deleted bool
 }
 
 type Server struct {
@@ -81,6 +83,34 @@ func (s *Server) CreateTimeline(tenant ids.TenantID, tl ids.TimelineID, start ls
 	return nil
 }
 
+func (s *Server) DeleteTimeline(tenant ids.TenantID, tl ids.TimelineID) error {
+	k := key{tenant, tl}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	t := s.timelines[k]
+	delete(s.timelines, k)
+	dir := s.path(k)
+	gone := dir + ".deleted"
+	err := os.Rename(dir, gone)
+	s.mu.Unlock()
+	if errors.Is(err, fs.ErrNotExist) && t == nil {
+		return fmt.Errorf("%w: %s/%s", ErrNoTimeline, tenant, tl)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if t != nil {
+		t.mu.Lock()
+		t.deleted = true
+		t.acc.Close()
+		t.mu.Unlock()
+	}
+	return os.RemoveAll(gone)
+}
+
 type Status struct {
 	Term                uint64
 	FlushLsn            lsn.Lsn
@@ -98,6 +128,9 @@ func (s *Server) Status(tenant ids.TenantID, tl ids.TimelineID) (Status, error) 
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deleted {
+		return Status{}, fmt.Errorf("%w: %s/%s", ErrNoTimeline, tenant, tl)
+	}
 	return Status{
 		Term:                t.acc.Term(),
 		FlushLsn:            t.acc.FlushLsn(),
@@ -263,6 +296,9 @@ func (s *Server) lookup(k key) (*timeline, error) {
 func (t *timeline) do(req protocol.Message) (protocol.Message, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deleted {
+		return nil, ErrNoTimeline
+	}
 	switch m := req.(type) {
 	case protocol.Greeting:
 		return t.acc.Greeting(m)
@@ -287,6 +323,9 @@ func (t *timeline) do(req protocol.Message) (protocol.Message, error) {
 func (t *timeline) next(pos lsn.Lsn, buf []byte) ([]byte, lsn.Lsn, <-chan struct{}, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deleted {
+		return nil, 0, nil, ErrNoTimeline
+	}
 	commit, wait := t.acc.CommitLsn(), t.acc.CommitChanged()
 	if pos >= commit {
 		return nil, commit, wait, nil
@@ -309,7 +348,9 @@ func (t *timeline) feedback(r *bufio.Reader) {
 			return
 		}
 		t.mu.Lock()
-		t.acc.SetRemoteConsistentLsn(f.RemoteConsistentLsn)
+		if !t.deleted {
+			t.acc.SetRemoteConsistentLsn(f.RemoteConsistentLsn)
+		}
 		t.mu.Unlock()
 	}
 }
@@ -331,8 +372,10 @@ func (s *Server) maintain(every time.Duration) {
 		s.mu.Unlock()
 		for _, t := range ts {
 			t.mu.Lock()
-			t.acc.Trim()
-			t.acc.Checkpoint()
+			if !t.deleted {
+				t.acc.Trim()
+				t.acc.Checkpoint()
+			}
 			t.mu.Unlock()
 		}
 	}
