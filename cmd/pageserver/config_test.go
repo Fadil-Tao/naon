@@ -27,7 +27,7 @@ func TestLoadConfigMissingFileUsesDefaults(t *testing.T) {
 		t.Fatalf("config = %+v, want defaults %+v", cfg, defaultConfig())
 	}
 	want := Config{ListenPgAddr: "127.0.0.1:64000", ListenHTTPAddr: "127.0.0.1:9898", WaitLsnTimeout: 30 * time.Second, ShutdownTimeout: 60 * time.Second,
-		GCHorizon: 64 << 20, GCPeriod: time.Hour}
+		CheckpointDistance: 256 << 20, CheckpointTimeout: 10 * time.Minute, GCHorizon: 64 << 20, GCPeriod: time.Hour}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("defaults = %+v, want %+v", cfg, want)
 	}
@@ -37,6 +37,8 @@ func TestLoadConfigFull(t *testing.T) {
 	path := writeConfig(t, `
 listen_pg_addr = "0.0.0.0:7000"
 wait_lsn_timeout = "5s"
+checkpoint_distance = 1048576
+checkpoint_timeout = "30s"
 gc_horizon = 0
 gc_period = "10m"
 safekeepers = [
@@ -50,14 +52,16 @@ remote_storage = { endpoint = "minio:9000", bucket_name = "naon", bucket_region 
 		t.Fatal(err)
 	}
 	want := Config{
-		ListenPgAddr:    "0.0.0.0:7000",
-		ListenHTTPAddr:  "127.0.0.1:9898",
-		WaitLsnTimeout:  5 * time.Second,
-		ShutdownTimeout: 60 * time.Second,
-		GCHorizon:       0,
-		GCPeriod:        10 * time.Minute,
-		Safekeepers:     []Safekeeper{{Addr: "sk1:5454", HTTP: "http://sk1:7676"}, {Addr: "sk2:5454", HTTP: "http://sk2:7676"}},
-		RemoteStorage:   &RemoteStorage{Endpoint: "minio:9000", BucketName: "naon", BucketRegion: "eu", PrefixInBucket: "ps", UseSSL: true},
+		ListenPgAddr:       "0.0.0.0:7000",
+		ListenHTTPAddr:     "127.0.0.1:9898",
+		WaitLsnTimeout:     5 * time.Second,
+		ShutdownTimeout:    60 * time.Second,
+		CheckpointDistance: 1 << 20,
+		CheckpointTimeout:  30 * time.Second,
+		GCHorizon:          0,
+		GCPeriod:           10 * time.Minute,
+		Safekeepers:        []Safekeeper{{Addr: "sk1:5454", HTTP: "http://sk1:7676"}, {Addr: "sk2:5454", HTTP: "http://sk2:7676"}},
+		RemoteStorage:      &RemoteStorage{Endpoint: "minio:9000", BucketName: "naon", BucketRegion: "eu", PrefixInBucket: "ps", UseSSL: true},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("config = %+v\nwant %+v", cfg, want)
@@ -90,6 +94,8 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"safekeeper without addr", `safekeepers = [{ addr = "sk1:5454", http = "h" }, { http = "h" }]`, "safekeepers[1] needs addr and http"},
 		{"remote without endpoint", `remote_storage = { bucket_name = "b" }`, "remote_storage needs endpoint and bucket_name"},
 		{"remote without bucket", `remote_storage = { endpoint = "m" }`, "remote_storage needs endpoint and bucket_name"},
+		{"zero checkpoint distance", `checkpoint_distance = 0`, "checkpoint_distance and checkpoint_timeout must be positive"},
+		{"zero checkpoint timeout", `checkpoint_timeout = "0s"`, "checkpoint_distance and checkpoint_timeout must be positive"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

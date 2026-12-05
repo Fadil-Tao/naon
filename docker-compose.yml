@@ -97,6 +97,10 @@ configs:
     content: |
       listen_pg_addr   = "0.0.0.0:64000"
       listen_http_addr = "0.0.0.0:9898"
+      # demo-sized: flush layers early so `naon db gc` has something to remove
+      checkpoint_distance = 1048576
+      checkpoint_timeout  = "30s"
+      gc_horizon          = 1048576
       safekeepers = [
         { addr = "sk1:5454", http = "http://sk1:7676" },
         { addr = "sk2:5454", http = "http://sk2:7676" },

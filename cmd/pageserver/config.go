@@ -14,14 +14,16 @@ import (
 const configFileName = "pageserver.toml"
 
 type Config struct {
-	ListenPgAddr    string         `toml:"listen_pg_addr"`
-	ListenHTTPAddr  string         `toml:"listen_http_addr"`
-	WaitLsnTimeout  time.Duration  `toml:"wait_lsn_timeout"`
-	ShutdownTimeout time.Duration  `toml:"shutdown_timeout"`
-	GCHorizon       uint64         `toml:"gc_horizon"`
-	GCPeriod        time.Duration  `toml:"gc_period"`
-	Safekeepers     []Safekeeper   `toml:"safekeepers"`
-	RemoteStorage   *RemoteStorage `toml:"remote_storage"`
+	ListenPgAddr       string         `toml:"listen_pg_addr"`
+	ListenHTTPAddr     string         `toml:"listen_http_addr"`
+	WaitLsnTimeout     time.Duration  `toml:"wait_lsn_timeout"`
+	ShutdownTimeout    time.Duration  `toml:"shutdown_timeout"`
+	CheckpointDistance uint64         `toml:"checkpoint_distance"`
+	CheckpointTimeout  time.Duration  `toml:"checkpoint_timeout"`
+	GCHorizon          uint64         `toml:"gc_horizon"`
+	GCPeriod           time.Duration  `toml:"gc_period"`
+	Safekeepers        []Safekeeper   `toml:"safekeepers"`
+	RemoteStorage      *RemoteStorage `toml:"remote_storage"`
 }
 
 type Safekeeper struct {
@@ -39,12 +41,14 @@ type RemoteStorage struct {
 
 func defaultConfig() Config {
 	return Config{
-		ListenPgAddr:    "127.0.0.1:64000",
-		ListenHTTPAddr:  "127.0.0.1:9898",
-		WaitLsnTimeout:  30 * time.Second,
-		ShutdownTimeout: 60 * time.Second,
-		GCHorizon:       timeline.DefaultConfig().GCHorizon,
-		GCPeriod:        timeline.DefaultConfig().GCPeriod,
+		ListenPgAddr:       "127.0.0.1:64000",
+		ListenHTTPAddr:     "127.0.0.1:9898",
+		WaitLsnTimeout:     30 * time.Second,
+		ShutdownTimeout:    60 * time.Second,
+		CheckpointDistance: timeline.DefaultConfig().CheckpointDistance,
+		CheckpointTimeout:  timeline.DefaultConfig().CheckpointTimeout,
+		GCHorizon:          timeline.DefaultConfig().GCHorizon,
+		GCPeriod:           timeline.DefaultConfig().GCPeriod,
 	}
 }
 
@@ -59,6 +63,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if keys := md.Undecoded(); len(keys) > 0 {
 		return Config{}, fmt.Errorf("pageserver: %s: unknown keys %v", path, keys)
+	}
+	if cfg.CheckpointDistance == 0 || cfg.CheckpointTimeout <= 0 {
+		return Config{}, fmt.Errorf("pageserver: %s: checkpoint_distance and checkpoint_timeout must be positive", path)
 	}
 	for i, sk := range cfg.Safekeepers {
 		if sk.Addr == "" || sk.HTTP == "" {

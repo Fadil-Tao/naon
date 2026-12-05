@@ -65,6 +65,7 @@ func main() {
 		log.Fatal(err)
 	}
 	tcfg := timeline.DefaultConfig()
+	tcfg.CheckpointDistance, tcfg.CheckpointTimeout = cfg.CheckpointDistance, cfg.CheckpointTimeout
 	tcfg.GCHorizon, tcfg.GCPeriod = cfg.GCHorizon, cfg.GCPeriod
 	manager, err := tenantmanager.Open(ctx, *workdir, tenantmanager.Config{
 		Timeline:     tcfg,
