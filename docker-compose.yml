@@ -82,7 +82,46 @@ services:
       sk3: { condition: service_healthy }
       pageserver: { condition: service_healthy }
 
+  dns:
+    image: coredns/coredns:1.11.3
+    command: ["-conf", "/Corefile"]
+    configs:
+      - source: corefile
+        target: /Corefile
+    networks:
+      default:
+        ipv4_address: 172.29.53.53
+
+  e2e:
+    image: node:22-slim
+    profiles: ["e2e"]
+    dns: [172.29.53.53]
+    working_dir: /e2e
+    volumes: ["./e2e/libsql:/e2e:ro"]
+    environment:
+      NAON_HOST: http://naon.internal:8080
+      NAON_TOKEN: ${NAON_ADMIN_TOKEN:-naon-dev}
+    command: ["node", "--test", "test.mjs"]
+    depends_on:
+      controlplane: { condition: service_healthy }
+      dns: { condition: service_started }
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.53.0/24
+
 configs:
+  corefile:
+    content: |
+      naon.internal {
+        rewrite name regex (.+\.)?naon\.internal\.$ controlplane. answer auto
+        forward . 127.0.0.11
+      }
+      . {
+        forward . 127.0.0.11
+      }
   controlplane-toml:
     content: |
       listen_http_addr = "0.0.0.0:8080"

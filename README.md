@@ -45,6 +45,18 @@ The hostname picks the database: `<branch>--<db>.<domain>`, or `<db>.<domain>` f
 `main`. `*.localhost` resolves to your machine with no setup; other domains need a
 wildcard DNS entry (`hrana_domains` in `controlplane.toml`).
 
+Inside compose, the `dns` service answers `*.naon.internal` with the control plane.
+Point your app's container at it:
+
+```yaml
+  myapp:
+    dns: [172.29.53.53]
+    environment:
+      DATABASE_URL: http://shop.naon.internal:8080
+```
+
+`docker compose run --rm e2e` runs the client tests this way.
+
 `authToken` is the database token from `naon db create` (`naon db token shop` makes a
 new one); it works on every branch of that database. Tokens travel as plain HTTP
 headers, so put a TLS proxy in front of naon on any shared network.
