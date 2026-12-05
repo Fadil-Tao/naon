@@ -61,6 +61,35 @@ Point your app's container at it:
 new one); it works on every branch of that database. Tokens travel as plain HTTP
 headers, so put a TLS proxy in front of naon on any shared network.
 
+## Kubernetes
+
+`deploy/k8s` is plain kustomize and works on any cluster (kind, k3s, minikube, …).
+It runs 3 safekeepers, a pageserver and the control plane as StatefulSets, each with
+a volume from the cluster's default StorageClass.
+
+```bash
+docker build -t naon:dev .
+kind load docker-image naon:dev          # k3s: docker save naon:dev | sudo k3s ctr images import -
+                                         # minikube: minikube image load naon:dev
+kubectl apply -k deploy/k8s
+kubectl -n naon create secret generic naon-admin --from-literal=token="$(openssl rand -hex 32)"
+kubectl -n naon port-forward svc/controlplane 8080   # then use http://shop.localhost:8080
+```
+
+For apps inside the cluster, add this line to the `.:53` block of the cluster's CoreDNS
+config so `*.naon.internal` resolves to the control plane:
+
+```bash
+kubectl -n kube-system get cm coredns -o yaml \
+  | sed 's/^\( *\)ready$/&\n\1rewrite name regex (.+\\.)?naon\\.internal\\.$ controlplane.naon.svc.cluster.local. answer auto/' \
+  | kubectl replace -f -
+kubectl -n kube-system rollout restart deploy/coredns
+```
+
+Apps then use `http://shop.naon.internal:8080`. From outside the cluster,
+`kubectl apply -f deploy/k8s/ingress.yaml` routes `*.naon.internal` through your
+ingress controller (point wildcard DNS for it at the ingress).
+
 ## Status
 
 Works: create and drop databases, branch at any LSN, delete branches, time-travel reads
@@ -80,6 +109,7 @@ cmd/safekeeper      safekeeper
 internal/compute    SQLite VFS that reads pages and writes WAL
 internal/...        pageserver, safekeeper, controlplane, hrana packages
 e2e/libsql          @libsql/client + Drizzle end-to-end tests
+deploy/k8s          Kubernetes manifests (kustomize)
 ```
 
 ## Acknowledgements and licensing

@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pageserver
+spec:
+  selector:
+    app: pageserver
+  ports:
+    - name: pg
+      port: 64000
+    - name: http
+      port: 9898
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pageserver
+spec:
+  serviceName: pageserver
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pageserver
+  template:
+    metadata:
+      labels:
+        app: pageserver
+    spec:
+      terminationGracePeriodSeconds: 70
+      containers:
+        - name: pageserver
+          image: naon:dev
+          imagePullPolicy: IfNotPresent
+          command: ["pageserver", "-D", "/data"]
+          ports:
+            - name: pg
+              containerPort: 64000
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /data/pageserver.toml
+              subPath: pageserver.toml
+      volumes:
+        - name: config
+          configMap:
+            name: naon-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi

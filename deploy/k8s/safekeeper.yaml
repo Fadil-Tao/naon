@@ -1,0 +1,65 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: safekeeper
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: safekeeper
+  ports:
+    - name: wal
+      port: 5454
+    - name: http
+      port: 7676
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: safekeeper
+spec:
+  serviceName: safekeeper
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: safekeeper
+  template:
+    metadata:
+      labels:
+        app: safekeeper
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: safekeeper
+      containers:
+        - name: safekeeper
+          image: naon:dev
+          imagePullPolicy: IfNotPresent
+          command: ["safekeeper", "-dir", "/data", "-listen", ":5454", "-http", ":7676"]
+          ports:
+            - name: wal
+              containerPort: 5454
+            - name: http
+              containerPort: 7676
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

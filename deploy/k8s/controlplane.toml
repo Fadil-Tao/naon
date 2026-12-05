@@ -1,0 +1,8 @@
+listen_http_addr = "0.0.0.0:8080"
+hrana_domains = ["localhost", "naon.internal"]
+pageserver = { addr = "pageserver:64000", http = "http://pageserver:9898" }
+safekeepers = [
+  { addr = "safekeeper-0.safekeeper:5454", http = "http://safekeeper-0.safekeeper:7676" },
+  { addr = "safekeeper-1.safekeeper:5454", http = "http://safekeeper-1.safekeeper:7676" },
+  { addr = "safekeeper-2.safekeeper:5454", http = "http://safekeeper-2.safekeeper:7676" },
+]
