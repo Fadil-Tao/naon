@@ -21,12 +21,19 @@ type Error struct {
 func (e *Error) Error() string { return e.Msg }
 
 type Client struct {
-	base string
-	http *http.Client
+	base  string
+	token string
+	http  *http.Client
 }
 
-func NewClient(base string) *Client {
-	return &Client{base: strings.TrimSuffix(base, "/"), http: &http.Client{Timeout: 2 * time.Minute}}
+func NewClient(base, token string) *Client {
+	return &Client{base: strings.TrimSuffix(base, "/"), token: token, http: &http.Client{Timeout: 2 * time.Minute}}
+}
+
+func (c *Client) RotateToken(ctx context.Context, db string) (string, error) {
+	var out TokenResponse
+	err := c.do(ctx, http.MethodPost, c.base+"/v1/databases/"+url.PathEscape(db)+"/token", struct{}{}, &out)
+	return out.Token, err
 }
 
 func (c *Client) BranchURL(db, branch string) string {
@@ -122,6 +129,9 @@ func (c *Client) do(ctx context.Context, method, u string, body, out any) error 
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

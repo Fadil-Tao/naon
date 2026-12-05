@@ -95,6 +95,11 @@ func (s *Server) Wrap(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "text/plain")
 			fmt.Fprintln(w, "naon: hrana over http v2")
 		case r.URL.Path == "/v2/pipeline" && r.Method == http.MethodPost:
+			if !s.cp.CanQuery(db, controlplane.Bearer(r)) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				fail(w, http.StatusUnauthorized, protoError("UNAUTHORIZED", "missing or wrong token for database %s", db))
+				return
+			}
 			s.pipeline(w, r, db, branch)
 		default:
 			fail(w, http.StatusNotFound, protoError("NOT_FOUND", "%s %s is not served here", r.Method, r.URL.Path))

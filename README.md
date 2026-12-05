@@ -22,8 +22,9 @@ naon CLI ───────────────────────�
 ```bash
 docker compose up -d --wait
 go install ./cmd/naon
+export NAON_TOKEN=naon-dev                # compose's admin token; set NAON_ADMIN_TOKEN to change it
 
-naon db create shop
+naon db create shop                      # prints the database token once
 naon db branch shop preview
 naon db shell shop -branch preview      # BEGIN/COMMIT work; .help for commands
 naon db url shop -branch preview        # http://preview--shop.localhost:8080
@@ -36,7 +37,7 @@ libSQL's SQL-over-HTTP protocol, so Turso's clients work unchanged:
 
 ```js
 import { createClient } from "@libsql/client";
-const db = createClient({ url: "http://preview--shop.localhost:8080" });
+const db = createClient({ url: "http://preview--shop.localhost:8080", authToken: "naon_…" });
 await db.execute({ sql: "SELECT * FROM users WHERE id = ?", args: [1] });
 ```
 
@@ -44,13 +45,18 @@ The hostname picks the database: `<branch>--<db>.<domain>`, or `<db>.<domain>` f
 `main`. `*.localhost` resolves to your machine with no setup; other domains need a
 wildcard DNS entry (`hrana_domains` in `controlplane.toml`).
 
+`authToken` is the database token from `naon db create` (`naon db token shop` makes a
+new one); it works on every branch of that database. Tokens travel as plain HTTP
+headers, so put a TLS proxy in front of naon on any shared network.
+
 ## Status
 
-Works: create, branch at any LSN, time-travel reads (`naon db shell shop -at 0/4220`),
-interactive transactions, quorum commits, writer fencing, S3 upload.
+Works: create, branch at any LSN, delete branches, time-travel reads
+(`naon db shell shop -at 0/4220`), interactive transactions, quorum commits, writer
+fencing, S3 upload, pageserver GC (`naon db gc shop`), admin and database tokens.
 
-Missing: auth, pageserver GC and compaction (disk grows forever), stopping idle
-computes. Not for production.
+Missing: L0→L1 compaction, time-based retention, stopping idle computes, TLS.
+Not for production.
 
 ## Layout
 

@@ -12,6 +12,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/iox"
 	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
@@ -43,14 +44,16 @@ type Branch struct {
 }
 
 type Database struct {
-	Tenant   string            `toml:"tenant"`
-	Branches map[string]Branch `toml:"branches"`
+	Tenant    string            `toml:"tenant"`
+	TokenHash string            `toml:"token_hash,omitempty"`
+	Branches  map[string]Branch `toml:"branches"`
 }
 
 type Config struct {
 	SegmentSize uint64
 	Pageserver  Service
 	Safekeepers []Service
+	AdminToken  string
 }
 
 func (c *Config) validate() error {
@@ -95,11 +98,7 @@ func saveState(path string, st *state) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return iox.WriteFile(path, buf.Bytes())
 }
 
 func (s *state) clone() map[string]Database {

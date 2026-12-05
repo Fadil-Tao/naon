@@ -97,10 +97,10 @@ func reader(t *testing.T, cp *ControlPlane, db, branch string, at lsn.Lsn) *Sess
 func TestCreateWriteBranchTimeTravel(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
 	ctx := context.Background()
-	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cp.CreateDatabase(ctx, "shop"); !errors.Is(err, ErrExists) {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); !errors.Is(err, ErrExists) {
 		t.Fatalf("second create: %v, want ErrExists", err)
 	}
 
@@ -167,7 +167,7 @@ func TestCreateResumesAfterFailure(t *testing.T) {
 	cp := c.controlPlane(t)
 	ctx := context.Background()
 	c.Safekeepers[1].Down.Store(true)
-	if _, err := cp.CreateDatabase(ctx, "shop"); !errors.Is(err, ErrService) {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); !errors.Is(err, ErrService) {
 		t.Fatalf("create with a safekeeper down: %v, want ErrService", err)
 	}
 	saved := cp.Databases()["shop"]
@@ -180,7 +180,7 @@ func TestCreateResumesAfterFailure(t *testing.T) {
 		t.Fatal("ids were not saved before the failing calls")
 	}
 	c.Safekeepers[1].Down.Store(false)
-	d, err := reloaded.CreateDatabase(ctx, "shop")
+	d, _, err := reloaded.CreateDatabase(ctx, "shop")
 	if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestCreateResumesAfterFailure(t *testing.T) {
 func TestBranchRules(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
 	ctx := context.Background()
-	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
 	s := writer(t, cp, "shop", "main")
@@ -248,7 +248,7 @@ func TestBranchRules(t *testing.T) {
 
 func TestWriterFencing(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
-	if _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
 		t.Fatal(err)
 	}
 	first := writer(t, cp, "shop", "main")
@@ -267,7 +267,7 @@ func TestOneSafekeeperDown(t *testing.T) {
 	c := newCluster(t)
 	cp := c.controlPlane(t)
 	ctx := context.Background()
-	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
 	c.Safekeepers[0].Stop()
@@ -317,7 +317,7 @@ func TestStatusOfUnknownTimeline(t *testing.T) {
 
 func TestReaderUsesOneConnection(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
-	if _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
 		t.Fatal(err)
 	}
 	w := writer(t, cp, "shop", "main")
@@ -374,7 +374,7 @@ func TestConfig(t *testing.T) {
 		t.Fatalf("status on unknown db: %v", err)
 	}
 	for _, name := range []string{"", "a/b", "a b", "../x", strings.Repeat("x", 31), "Shop", "a_b", "a--b", "-a", "a-", "a.b"} {
-		if _, err := cp.CreateDatabase(context.Background(), name); !errors.Is(err, ErrBadName) {
+		if _, _, err := cp.CreateDatabase(context.Background(), name); !errors.Is(err, ErrBadName) {
 			t.Fatalf("create %q: %v, want ErrBadName", name, err)
 		}
 		if _, err := cp.Branch(context.Background(), "shop", name, "main", 0); !errors.Is(err, ErrBadName) {
@@ -414,7 +414,7 @@ func TestConfig(t *testing.T) {
 
 func TestComputesReopenBrokenWriter(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
-	if _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
 		t.Fatal(err)
 	}
 	computes := NewComputes(cp)
@@ -461,7 +461,7 @@ func TestDeleteBranch(t *testing.T) {
 	c := newCluster(t)
 	cp := c.controlPlane(t)
 	ctx := context.Background()
-	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
 	s := writer(t, cp, "shop", "main")
@@ -555,7 +555,7 @@ func TestDeleteBranch(t *testing.T) {
 func TestGCPassthrough(t *testing.T) {
 	cp := newCluster(t).controlPlane(t)
 	ctx := context.Background()
-	if _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
 		t.Fatal(err)
 	}
 	zero := uint64(0)

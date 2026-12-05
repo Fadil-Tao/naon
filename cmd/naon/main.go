@@ -24,7 +24,7 @@ const (
 	defaultBranch = "main"
 )
 
-const usage = `usage: naon [-host url] <command>
+const usage = `usage: naon [-host url] [-token t] <command>
 
   db create <name>
   db branch <name> <branch> [-from main] [-at lsn]
@@ -33,9 +33,11 @@ const usage = `usage: naon [-host url] <command>
   db show <name>
   db url <name> [-branch main]
   db gc <name> [-branch main] [-horizon bytes]
+  db token <name>
   db shell <name> [-branch main] [-at lsn]
   shell <url> [-at lsn]
 
+-token (or NAON_TOKEN) is the admin token, or a database token for shell.
 -host defaults to NAON_HOST, or ` + defaultHost + ` when unset. It must be a
 hostname, not an IP: database URLs put the branch and name in front of it,
 like http://preview--shop.localhost:8080.
@@ -60,17 +62,18 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	global := flag.NewFlagSet("naon", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
 	host := global.String("host", envOr("NAON_HOST", defaultHost), "control plane URL")
+	token := global.String("token", os.Getenv("NAON_TOKEN"), "admin or database token")
 	if err := global.Parse(args); err != nil {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
 	rest := global.Args()
 	if len(rest) >= 1 && rest[0] == "shell" {
-		return cmdShellURL(ctx, rest[1:], in, out)
+		return cmdShellURL(ctx, *token, rest[1:], in, out)
 	}
 	if len(rest) < 2 || rest[0] != "db" {
 		return errUsage
 	}
-	client := httpapi.NewClient(*host)
+	client := httpapi.NewClient(*host, *token)
 	switch rest[1] {
 	case "create":
 		return cmdCreate(ctx, client, rest[2:], out)
@@ -85,7 +88,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "gc":
 		return cmdGC(ctx, client, rest[2:], out)
 	case "shell":
-		return cmdShell(ctx, *host, rest[2:], in, out)
+		return cmdShell(ctx, *host, *token, rest[2:], in, out)
+	case "token":
+		return cmdToken(ctx, client, rest[2:], out)
 	}
 	return errUsage
 }
@@ -104,6 +109,26 @@ func cmdCreate(ctx context.Context, client *httpapi.Client, args []string, out i
 		return err
 	}
 	fmt.Fprintf(out, "created %s (tenant %s), branch %s at %s\n", d.Name, d.Tenant, d.Branches[0].Name, d.Branches[0].Lsn)
+	if d.Token != "" {
+		fmt.Fprintf(out, "token: %s (shown once, save it; naon db token %s makes a new one)\n", d.Token, d.Name)
+	}
+	return nil
+}
+
+func cmdToken(ctx context.Context, client *httpapi.Client, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("token", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	token, err := client.RotateToken(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "token: %s (the old token for %s no longer works)\n", token, pos[0])
 	return nil
 }
 
@@ -252,7 +277,7 @@ func cmdURL(host string, args []string, out io.Writer) error {
 	return nil
 }
 
-func cmdShell(ctx context.Context, host string, args []string, in io.Reader, out io.Writer) error {
+func cmdShell(ctx context.Context, host, token string, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	branch := fs.String("branch", defaultBranch, "branch")
@@ -265,10 +290,10 @@ func cmdShell(ctx context.Context, host string, args []string, in io.Reader, out
 	if err != nil {
 		return err
 	}
-	return startShell(ctx, u, *at, in, out)
+	return startShell(ctx, u, *at, token, in, out)
 }
 
-func cmdShellURL(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+func cmdShellURL(ctx context.Context, token string, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	at := fs.String("at", "", "read-only at this LSN")
@@ -276,14 +301,14 @@ func cmdShellURL(ctx context.Context, args []string, in io.Reader, out io.Writer
 	if err != nil {
 		return err
 	}
-	return startShell(ctx, pos[0], *at, in, out)
+	return startShell(ctx, pos[0], *at, token, in, out)
 }
 
-func startShell(ctx context.Context, u, at string, in io.Reader, out io.Writer) error {
+func startShell(ctx context.Context, u, at, token string, in io.Reader, out io.Writer) error {
 	if err := checkLsn(at); err != nil {
 		return err
 	}
-	s, err := openSession(ctx, u, at)
+	s, err := openSession(ctx, u, at, token)
 	if err != nil {
 		return err
 	}

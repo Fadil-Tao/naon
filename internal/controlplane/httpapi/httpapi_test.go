@@ -20,10 +20,12 @@ type fixture struct {
 	url    string
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newAuthFixture(t, "") }
+
+func newAuthFixture(t *testing.T, admin string) *fixture {
 	t.Helper()
 	c := cptest.New(t)
-	cfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}}
+	cfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}, AdminToken: admin}
 	for _, sk := range c.Safekeepers {
 		cfg.Safekeepers = append(cfg.Safekeepers, controlplane.Service{Addr: sk.Addr, HTTP: sk.HTTP})
 	}
@@ -37,7 +39,7 @@ func newFixture(t *testing.T) *fixture {
 		srv.Close()
 		computes.Close()
 	})
-	return &fixture{client: NewClient(srv.URL), cp: cp, url: srv.URL}
+	return &fixture{client: NewClient(srv.URL, admin), cp: cp, url: srv.URL}
 }
 
 func (f *fixture) create(t *testing.T, db string) {
@@ -303,5 +305,37 @@ func TestDeleteBranchAndGC(t *testing.T) {
 	}
 	if _, err := f.client.GC(ctx, "shop", "feature", nil); status(err) != http.StatusNotFound {
 		t.Fatalf("gc a deleted branch: %v, want 404", err)
+	}
+}
+
+func TestAdminAuth(t *testing.T) {
+	f := newAuthFixture(t, "admin-secret")
+	ctx := context.Background()
+	info, err := f.client.CreateDatabase(ctx, "shop")
+	if err != nil || !strings.HasPrefix(info.Token, "naon_") {
+		t.Fatalf("create = %+v, %v; want a database token", info, err)
+	}
+	for name, token := range map[string]string{"none": "", "wrong": "nope", "database token": info.Token} {
+		if _, err := NewClient(f.url, token).Databases(ctx); status(err) != http.StatusUnauthorized {
+			t.Fatalf("list with %s: %v, want 401", name, err)
+		}
+	}
+	resp, err := http.Get(f.url + "/v1/databases")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("raw request = %d %q", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+	}
+	if list, err := f.client.Databases(ctx); err != nil || len(list) != 1 || list[0].Token != "" {
+		t.Fatalf("admin list = %+v, %v; tokens must never be listed", list, err)
+	}
+	fresh, err := f.client.RotateToken(ctx, "shop")
+	if err != nil || fresh == info.Token || !f.cp.CanQuery("shop", fresh) || f.cp.CanQuery("shop", info.Token) {
+		t.Fatalf("rotate = %q, %v", fresh, err)
+	}
+	if _, err := f.client.RotateToken(ctx, "nope"); status(err) != http.StatusNotFound {
+		t.Fatalf("rotate unknown: %v, want 404", err)
 	}
 }

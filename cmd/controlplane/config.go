@@ -16,6 +16,7 @@ type Config struct {
 	ListenHTTPAddr   string                 `toml:"listen_http_addr"`
 	ShutdownTimeout  time.Duration          `toml:"shutdown_timeout"`
 	SegmentSize      uint64                 `toml:"segment_size"`
+	AdminToken       string                 `toml:"admin_token"`
 	HranaDomains     []string               `toml:"hrana_domains"`
 	HranaTxTimeout   time.Duration          `toml:"hrana_tx_timeout"`
 	HranaIdleTimeout time.Duration          `toml:"hrana_idle_timeout"`
@@ -52,5 +53,5 @@ func (c Config) hrana() hrana.Config {
 }
 
 func (c Config) controlPlane() controlplane.Config {
-	return controlplane.Config{SegmentSize: c.SegmentSize, Pageserver: c.Pageserver, Safekeepers: c.Safekeepers}
+	return controlplane.Config{SegmentSize: c.SegmentSize, Pageserver: c.Pageserver, Safekeepers: c.Safekeepers, AdminToken: c.AdminToken}
 }

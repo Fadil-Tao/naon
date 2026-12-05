@@ -49,3 +49,6 @@ Thumbs.db
 
 # e2e node deps
 node_modules/
+
+# control plane catalog, belongs in its data directory, never in git
+state.toml

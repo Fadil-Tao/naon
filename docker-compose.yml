@@ -63,6 +63,8 @@ services:
   controlplane:
     <<: *naon
     command: ["controlplane", "-D", "/data"]
+    environment:
+      NAON_ADMIN_TOKEN: ${NAON_ADMIN_TOKEN:-naon-dev}
     volumes:
       - controlplane-data:/data
     configs:

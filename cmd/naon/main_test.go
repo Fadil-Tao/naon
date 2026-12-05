@@ -17,10 +17,12 @@ import (
 	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
 )
 
-func server(t *testing.T) string {
+func server(t *testing.T) string { return authServer(t, "") }
+
+func authServer(t *testing.T, admin string) string {
 	t.Helper()
 	c := cptest.New(t)
-	cfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}}
+	cfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}, AdminToken: admin}
 	for _, sk := range c.Safekeepers {
 		cfg.Safekeepers = append(cfg.Safekeepers, controlplane.Service{Addr: sk.Addr, HTTP: sk.HTTP})
 	}
@@ -56,7 +58,7 @@ func shellSession(t *testing.T) *hrana.Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := openSession(context.Background(), u, "")
+	s, err := openSession(context.Background(), u, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +158,7 @@ func TestShellMetaCommands(t *testing.T) {
 func TestCommands(t *testing.T) {
 	host := server(t)
 	out, err := naon(t, host, "", "db", "create", "shop")
-	if err != nil || !strings.HasPrefix(out, "created shop (tenant ") || !strings.HasSuffix(out, "branch main at 0/100\n") {
+	if err != nil || !strings.HasPrefix(out, "created shop (tenant ") || !strings.Contains(out, "branch main at 0/100\ntoken: naon_") {
 		t.Fatalf("create = %q, %v", out, err)
 	}
 	if _, err := naon(t, host, "CREATE TABLE t(x);\nINSERT INTO t VALUES (1);\n", "db", "shell", "shop"); err != nil {
@@ -267,5 +269,43 @@ func TestBranchDeleteAndGC(t *testing.T) {
 	}
 	if _, err := naon(t, host, "", "db", "gc", "shop", "-branch", "dev"); err == nil || !strings.Contains(err.Error(), "unknown branch") {
 		t.Fatalf("gc deleted branch: %v", err)
+	}
+}
+
+func TestAuthFlow(t *testing.T) {
+	host := authServer(t, "admin-secret")
+	if _, err := naon(t, host, "", "db", "list"); err == nil || !strings.Contains(err.Error(), "admin token required") {
+		t.Fatalf("list without a token: %v", err)
+	}
+	out, err := naon(t, host, "", "-token", "admin-secret", "db", "create", "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, _ := strings.Cut(out, "token: ")
+	dbToken, _, _ := strings.Cut(rest, " ")
+	if !strings.HasPrefix(dbToken, "naon_") {
+		t.Fatalf("no token in %q", out)
+	}
+	if _, err := naon(t, host, "", "-token", dbToken, "db", "list"); err == nil {
+		t.Fatal("database token reached the management API")
+	}
+	if out, err := naon(t, host, "SELECT 41 + 1 AS n;\n", "-token", dbToken, "db", "shell", "shop"); err != nil || out != "n\n42\n" {
+		t.Fatalf("shell with the database token = %q, %v", out, err)
+	}
+	if _, err := naon(t, host, "SELECT 1;\n", "db", "shell", "shop"); err == nil || !strings.Contains(err.Error(), "UNAUTHORIZED") {
+		t.Fatalf("shell without a token: %v", err)
+	}
+
+	t.Setenv("NAON_TOKEN", "admin-secret")
+	out, err = naon(t, host, "", "db", "token", "shop")
+	if err != nil || !strings.HasPrefix(out, "token: naon_") {
+		t.Fatalf("rotate via NAON_TOKEN = %q, %v", out, err)
+	}
+	newToken, _, _ := strings.Cut(strings.TrimPrefix(out, "token: "), " ")
+	if _, err := naon(t, host, "SELECT 1;\n", "-token", dbToken, "db", "shell", "shop"); err == nil {
+		t.Fatal("old database token still works after rotation")
+	}
+	if _, err := naon(t, host, "SELECT 1;\n", "-token", newToken, "db", "shell", "shop"); err != nil {
+		t.Fatalf("new database token: %v", err)
 	}
 }

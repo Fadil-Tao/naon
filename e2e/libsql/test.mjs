@@ -6,6 +6,7 @@ import { sqliteTable, integer, text } from "drizzle-orm/sqlite-core";
 import { eq } from "drizzle-orm";
 
 const host = process.env.NAON_HOST ?? "http://localhost:8080";
+const admin = process.env.NAON_TOKEN ?? "naon-dev";
 const name = `e2e${Date.now().toString(36)}`;
 
 function urlFor(db, branch = "main") {
@@ -17,7 +18,7 @@ function urlFor(db, branch = "main") {
 async function api(path, body) {
   const resp = await fetch(new URL(path, host), {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", authorization: `Bearer ${admin}` },
     body: JSON.stringify(body),
   });
   const text = await resp.text();
@@ -26,10 +27,12 @@ async function api(path, body) {
 }
 
 let db;
+let token;
 
 before(async () => {
-  await api("/v1/databases", { name });
-  db = createClient({ url: urlFor(name) });
+  ({ token } = await api("/v1/databases", { name }));
+  assert.match(token, /^naon_/);
+  db = createClient({ url: urlFor(name), authToken: token });
   await db.executeMultiple(`
     CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, avatar BLOB);
     CREATE TABLE wallet(user TEXT PRIMARY KEY, coins INTEGER NOT NULL);
@@ -112,7 +115,7 @@ test("read transaction works on plain SQLite", async () => {
 
 test("branches are separate databases behind their own URL", async () => {
   await api(`/v1/databases/${name}/branches`, { name: "preview" });
-  const preview = createClient({ url: urlFor(name, "preview") });
+  const preview = createClient({ url: urlFor(name, "preview"), authToken: token });
   await preview.execute({ sql: "INSERT INTO users(name) VALUES (?)", args: ["cici"] });
   const onPreview = await preview.execute("SELECT count(*) AS n FROM users");
   const onMain = await db.execute("SELECT count(*) AS n FROM users");
@@ -122,9 +125,17 @@ test("branches are separate databases behind their own URL", async () => {
 });
 
 test("unknown database is a clear error", async () => {
-  const ghost = createClient({ url: urlFor("ghost-db-404") });
+  const ghost = createClient({ url: urlFor("ghost-db-404"), authToken: admin });
   await assert.rejects(ghost.execute("SELECT 1"), /unknown database/);
   ghost.close();
+});
+
+test("a wrong or missing token is rejected", async () => {
+  for (const authToken of [undefined, "naon_wrong"]) {
+    const c = createClient({ url: urlFor(name), authToken });
+    await assert.rejects(c.execute("SELECT 1"), (e) => e instanceof LibsqlError && e.code === "UNAUTHORIZED");
+    c.close();
+  }
 });
 
 test("drizzle works on top of the client", async () => {

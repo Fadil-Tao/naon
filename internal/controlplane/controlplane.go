@@ -33,6 +33,8 @@ type ControlPlane struct {
 	cfg  Config
 	http *http.Client
 
+	adminHash string
+
 	mu    sync.Mutex
 	state *state
 }
@@ -48,7 +50,11 @@ func Open(dir string, cfg Config) (*ControlPlane, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ControlPlane{dir: dir, cfg: cfg, http: &http.Client{Timeout: time.Minute}, state: st}, nil
+	cp := &ControlPlane{dir: dir, cfg: cfg, http: &http.Client{Timeout: time.Minute}, state: st}
+	if cfg.AdminToken != "" {
+		cp.adminHash = hashToken(cfg.AdminToken)
+	}
+	return cp, nil
 }
 
 func (c *ControlPlane) Config() Config { return c.cfg }
@@ -77,46 +83,59 @@ func (c *ControlPlane) live(db, branch string) (ids.TenantID, ids.TimelineID, er
 	return tenant, tl, err
 }
 
-func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Database, error) {
+func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Database, string, error) {
 	if err := validName(name); err != nil {
-		return Database{}, err
+		return Database{}, "", err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d, existed := c.state.Databases[name]
+	var token string
 	if !existed {
+		var hash string
+		token, hash = newToken()
 		d = Database{
-			Tenant:   ids.NewTenantID().String(),
-			Branches: map[string]Branch{DefaultBranch: {Timeline: ids.NewTimelineID().String(), Lsn: StartLsn.String()}},
+			Tenant:    ids.NewTenantID().String(),
+			TokenHash: hash,
+			Branches:  map[string]Branch{DefaultBranch: {Timeline: ids.NewTimelineID().String(), Lsn: StartLsn.String()}},
 		}
 		c.state.Databases[name] = d
 		if err := c.save(); err != nil {
-			return Database{}, err
+			return Database{}, "", err
 		}
 	}
 	tenant, tl, _, err := c.state.resolve(name, DefaultBranch)
 	if err != nil {
-		return Database{}, err
+		return Database{}, "", err
 	}
 	tenantCreated, err := c.post(ctx, c.cfg.Pageserver.HTTP+"/v1/tenant/"+tenant.String(), nil)
 	if err != nil {
-		return Database{}, err
+		return Database{}, "", err
 	}
 	timelineCreated, err := c.post(ctx, c.cfg.Pageserver.HTTP+"/v1/tenant/"+tenant.String()+"/timeline", pshttp.TimelineCreateRequest{
 		NewTimelineID: tl.String(),
 		StartLsn:      StartLsn.String(),
 	})
 	if err != nil {
-		return Database{}, err
+		return Database{}, "", err
 	}
 	walCreated, err := c.createOnSafekeepers(ctx, tenant, tl, StartLsn)
 	if err != nil {
-		return Database{}, err
+		return Database{}, "", err
 	}
 	if existed && !tenantCreated && !timelineCreated && !walCreated {
-		return d, fmt.Errorf("%w: database %s", ErrExists, name)
+		return d, "", fmt.Errorf("%w: database %s", ErrExists, name)
 	}
-	return d, nil
+	if existed {
+		var hash string
+		token, hash = newToken()
+		d.TokenHash = hash
+		c.state.Databases[name] = d
+		if err := c.save(); err != nil {
+			return Database{}, "", err
+		}
+	}
+	return d, token, nil
 }
 
 func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn.Lsn) (Branch, error) {

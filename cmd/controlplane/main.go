@@ -27,6 +27,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if v := os.Getenv("NAON_ADMIN_TOKEN"); v != "" {
+		cfg.AdminToken = v
+	}
+	switch cfg.AdminToken {
+	case "":
+		log.Print("controlplane: WARNING: AUTH DISABLED, anyone who reaches this port can read and change every database; set admin_token or NAON_ADMIN_TOKEN")
+	case controlplane.DevToken:
+		log.Printf("controlplane: WARNING: using the public dev admin token %q; set NAON_ADMIN_TOKEN to a secret before exposing this", controlplane.DevToken)
+	}
 	cp, err := controlplane.Open(*workdir, cfg.controlPlane())
 	if err != nil {
 		log.Fatal(err)

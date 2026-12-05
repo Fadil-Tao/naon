@@ -15,8 +15,8 @@ const shellHelp = `.lsn    show the LSN of the last statement
 .quit   leave the shell (rolls back an open transaction)
 `
 
-func openSession(ctx context.Context, url, at string) (*hrana.Client, error) {
-	c, err := hrana.NewClient(url, at)
+func openSession(ctx context.Context, url, at, token string) (*hrana.Client, error) {
+	c, err := hrana.NewClient(url, at, token)
 	if err != nil {
 		return nil, err
 	}

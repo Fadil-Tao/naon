@@ -19,19 +19,20 @@ var ErrTxExpired = errors.New("hrana: transaction expired and was rolled back")
 type Client struct {
 	url   string
 	at    string
+	token string
 	http  *http.Client
 	baton *string
 	inTx  bool
 	lsn   string
 }
 
-func NewClient(rawURL, at string) (*Client, error) {
+func NewClient(rawURL, at, token string) (*Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("hrana: want an http(s) URL like http://demo.localhost:8080, got %q", rawURL)
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/v2/pipeline"
-	return &Client{url: u.String(), at: at, http: &http.Client{Timeout: 2 * time.Minute, Transport: transport()}}, nil
+	return &Client{url: u.String(), at: at, token: token, http: &http.Client{Timeout: 2 * time.Minute, Transport: transport()}}, nil
 }
 
 func transport() *http.Transport {
@@ -121,6 +122,9 @@ func (c *Client) send(ctx context.Context, reqs []StreamRequest) ([]clientResult
 	req.Header.Set("Content-Type", "application/json")
 	if c.at != "" {
 		req.Header.Set(AtLsnHeader, c.at)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

@@ -26,6 +26,7 @@ type CreateDatabaseRequest struct {
 
 type DatabaseInfo struct {
 	Name     string       `json:"name"`
+	Token    string       `json:"token,omitempty"`
 	Tenant   string       `json:"tenant"`
 	Branches []BranchInfo `json:"branches"`
 }
@@ -57,6 +58,10 @@ type BranchStatus struct {
 	SafekeepersUp       int    `json:"safekeepers_up"`
 	Safekeepers         int    `json:"safekeepers"`
 	Error               string `json:"error,omitempty"`
+}
+
+type TokenResponse struct {
+	Token string `json:"token"`
 }
 
 type GCRequest struct {
@@ -120,12 +125,22 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 			fail(w, err)
 			return
 		}
-		d, err := cp.CreateDatabase(r.Context(), req.Name)
+		d, token, err := cp.CreateDatabase(r.Context(), req.Name)
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		httputils.Reply(w, http.StatusCreated, databaseInfo(req.Name, d))
+		info := databaseInfo(req.Name, d)
+		info.Token = token
+		httputils.Reply(w, http.StatusCreated, info)
+	})
+	mux.HandleFunc("POST /v1/databases/{db}/token", func(w http.ResponseWriter, r *http.Request) {
+		token, err := cp.RotateToken(r.PathValue("db"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, TokenResponse{Token: token})
 	})
 	mux.HandleFunc("GET /v1/databases/{db}", func(w http.ResponseWriter, r *http.Request) {
 		sts, err := cp.Status(r.Context(), r.PathValue("db"))
@@ -222,7 +237,20 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 		}
 		httputils.Reply(w, http.StatusOK, BatchResponse{Results: results, Lsn: at})
 	})
-	return mux
+	return admin(cp, mux)
+}
+
+var errUnauthorized = errors.New("admin token required")
+
+func admin(cp *controlplane.ControlPlane, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !cp.IsAdmin(controlplane.Bearer(r)) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			httputils.Fail(w, http.StatusUnauthorized, errUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func databaseInfo(name string, d controlplane.Database) DatabaseInfo {

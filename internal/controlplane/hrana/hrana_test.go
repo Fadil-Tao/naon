@@ -18,12 +18,16 @@ import (
 type fixture struct {
 	url    string
 	server *Server
+	cp     *controlplane.ControlPlane
+	token  string
 }
 
-func newFixture(t *testing.T, cfg Config) *fixture {
+func newFixture(t *testing.T, cfg Config) *fixture { return newAuthFixture(t, cfg, "") }
+
+func newAuthFixture(t *testing.T, cfg Config, admin string) *fixture {
 	t.Helper()
 	c := cptest.New(t)
-	ccfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}}
+	ccfg := controlplane.Config{Pageserver: controlplane.Service{Addr: c.Pageserver.Addr, HTTP: c.Pageserver.HTTP}, AdminToken: admin}
 	for _, sk := range c.Safekeepers {
 		ccfg.Safekeepers = append(ccfg.Safekeepers, controlplane.Service{Addr: sk.Addr, HTTP: sk.HTTP})
 	}
@@ -31,7 +35,8 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cp.CreateDatabase(context.Background(), "demo"); err != nil {
+	_, token, err := cp.CreateDatabase(context.Background(), "demo")
+	if err != nil {
 		t.Fatal(err)
 	}
 	computes := controlplane.NewComputes(cp)
@@ -42,7 +47,7 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 		s.Close()
 		computes.Close()
 	})
-	return &fixture{url: srv.URL, server: s}
+	return &fixture{url: srv.URL, server: s, cp: cp, token: token}
 }
 
 type result struct {
@@ -417,5 +422,52 @@ func TestReadAtLsn(t *testing.T) {
 	}
 	if r := f.send(t, host, nil, map[string]string{AtLsnHeader: "zz"}, exec("SELECT 1")); r.Status != http.StatusBadRequest {
 		t.Fatalf("bad lsn = %+v", r)
+	}
+}
+
+func TestTokenAuth(t *testing.T) {
+	f := newAuthFixture(t, DefaultConfig(), "admin-secret")
+	ctx := context.Background()
+	if _, _, err := f.cp.CreateDatabase(ctx, "other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.cp.Branch(ctx, "demo", "dev", "main", 0); err != nil {
+		t.Fatal(err)
+	}
+	bearer := func(tok string) map[string]string { return map[string]string{"Authorization": "Bearer " + tok} }
+	for _, c := range []struct {
+		host   string
+		header map[string]string
+		want   int
+	}{
+		{"demo.localhost", nil, http.StatusUnauthorized},
+		{"demo.localhost", bearer("wrong"), http.StatusUnauthorized},
+		{"demo.localhost", bearer(f.token), http.StatusOK},
+		{"dev--demo.localhost", bearer(f.token), http.StatusOK},
+		{"other.localhost", bearer(f.token), http.StatusUnauthorized},
+		{"other.localhost", bearer("admin-secret"), http.StatusOK},
+	} {
+		r := f.send(t, c.host, nil, c.header, exec("SELECT 1"), closeReq())
+		if r.Status != c.want {
+			t.Fatalf("%s with %v = %d %+v, want %d", c.host, c.header, r.Status, r, c.want)
+		}
+		if c.want == http.StatusUnauthorized && r.Code != "UNAUTHORIZED" {
+			t.Fatalf("401 code = %q, want UNAUTHORIZED", r.Code)
+		}
+	}
+	req, _ := http.NewRequest(http.MethodGet, f.url+"/v2", nil)
+	req.Host = "demo.localhost"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("version probe without a token: %v %v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	c, err := NewClient("http://demo.localhost"+strings.TrimPrefix(f.url, "http://127.0.0.1"), "", f.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Execute(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("Go client with the database token: %v", err)
 	}
 }
