@@ -28,6 +28,7 @@ type DatabaseInfo struct {
 	Name     string       `json:"name"`
 	Token    string       `json:"token,omitempty"`
 	Tenant   string       `json:"tenant"`
+	Deleting bool         `json:"deleting,omitempty"`
 	Branches []BranchInfo `json:"branches"`
 }
 
@@ -133,6 +134,14 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 		info := databaseInfo(req.Name, d)
 		info.Token = token
 		httputils.Reply(w, http.StatusCreated, info)
+	})
+	mux.HandleFunc("DELETE /v1/databases/{db}", func(w http.ResponseWriter, r *http.Request) {
+		db := r.PathValue("db")
+		if err := cp.DropDatabase(r.Context(), db, func(b string) { computes.Drop(db, b) }); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
 	})
 	mux.HandleFunc("POST /v1/databases/{db}/token", func(w http.ResponseWriter, r *http.Request) {
 		token, err := cp.RotateToken(r.PathValue("db"))
@@ -254,7 +263,7 @@ func admin(cp *controlplane.ControlPlane, next http.Handler) http.Handler {
 }
 
 func databaseInfo(name string, d controlplane.Database) DatabaseInfo {
-	info := DatabaseInfo{Name: name, Tenant: d.Tenant, Branches: []BranchInfo{}}
+	info := DatabaseInfo{Name: name, Tenant: d.Tenant, Deleting: d.Deleting, Branches: []BranchInfo{}}
 	for _, b := range slices.Sorted(maps.Keys(d.Branches)) {
 		br := d.Branches[b]
 		info.Branches = append(info.Branches, BranchInfo{Name: b, Parent: br.Parent, Timeline: br.Timeline, Lsn: br.Lsn, Deleting: br.Deleting})
@@ -390,7 +399,7 @@ func fail(w http.ResponseWriter, err error) {
 		code = http.StatusServiceUnavailable
 	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
 		code = http.StatusNotFound
-	case errors.Is(err, controlplane.ErrExists), errors.Is(err, controlplane.ErrHasChildren):
+	case errors.Is(err, controlplane.ErrExists), errors.Is(err, controlplane.ErrHasChildren), errors.Is(err, controlplane.ErrDropping):
 		code = http.StatusConflict
 	case errors.Is(err, errBadRequest), errors.Is(err, errSQL), errors.Is(err, controlplane.ErrMainBranch),
 		errors.Is(err, controlplane.ErrBadName), errors.Is(err, controlplane.ErrUnaligned):

@@ -36,6 +36,11 @@ func (c *Client) RotateToken(ctx context.Context, db string) (string, error) {
 	return out.Token, err
 }
 
+func (c *Client) DropDatabase(ctx context.Context, db string) error {
+	var out struct{}
+	return c.do(ctx, http.MethodDelete, c.base+"/v1/databases/"+url.PathEscape(db), nil, &out)
+}
+
 func (c *Client) BranchURL(db, branch string) string {
 	return c.base + "/v1/databases/" + url.PathEscape(db) + "/branches/" + url.PathEscape(branch)
 }

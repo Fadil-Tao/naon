@@ -26,6 +26,7 @@ const maxRead = 1 << 20
 var (
 	ErrClosed          = errors.New("server: closed")
 	ErrNoTimeline      = errors.New("server: timeline not found")
+	ErrNoTenant        = errors.New("server: tenant not found")
 	ErrNotGreeted      = errors.New("server: greeting required first")
 	ErrUnexpectedFrame = errors.New("server: unexpected frame")
 )
@@ -103,12 +104,45 @@ func (s *Server) DeleteTimeline(tenant ids.TenantID, tl ids.TimelineID) error {
 		return err
 	}
 	if t != nil {
-		t.mu.Lock()
-		t.deleted = true
-		t.acc.Close()
-		t.mu.Unlock()
+		t.kill()
 	}
 	return os.RemoveAll(gone)
+}
+
+func (s *Server) DeleteTenant(tenant ids.TenantID) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	var doomed []*timeline
+	for k, t := range s.timelines {
+		if k.tenant == tenant {
+			doomed = append(doomed, t)
+			delete(s.timelines, k)
+		}
+	}
+	dir := filepath.Join(s.dir, tenant.String())
+	gone := dir + ".deleted"
+	err := os.Rename(dir, gone)
+	s.mu.Unlock()
+	if errors.Is(err, fs.ErrNotExist) && len(doomed) == 0 {
+		return fmt.Errorf("%w: %s", ErrNoTenant, tenant)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, t := range doomed {
+		t.kill()
+	}
+	return os.RemoveAll(gone)
+}
+
+func (t *timeline) kill() {
+	t.mu.Lock()
+	t.deleted = true
+	t.acc.Close()
+	t.mu.Unlock()
 }
 
 type Status struct {

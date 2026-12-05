@@ -51,7 +51,7 @@ headers, so put a TLS proxy in front of naon on any shared network.
 
 ## Status
 
-Works: create, branch at any LSN, delete branches, time-travel reads
+Works: create and drop databases, branch at any LSN, delete branches, time-travel reads
 (`naon db shell shop -at 0/4220`), interactive transactions, quorum commits, writer
 fencing, S3 upload, pageserver GC (`naon db gc shop`), admin and database tokens.
 

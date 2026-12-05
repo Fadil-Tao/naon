@@ -1,4 +1,4 @@
-import { test, before } from "node:test";
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createClient, LibsqlError } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
@@ -15,14 +15,14 @@ function urlFor(db, branch = "main") {
   return u.toString();
 }
 
-async function api(path, body) {
+async function api(path, body, method = "POST", want = 201) {
   const resp = await fetch(new URL(path, host), {
-    method: "POST",
+    method,
     headers: { "content-type": "application/json", authorization: `Bearer ${admin}` },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await resp.text();
-  assert.equal(resp.status, 201, text);
+  assert.equal(resp.status, want, text);
   return JSON.parse(text);
 }
 
@@ -37,6 +37,11 @@ before(async () => {
     CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, avatar BLOB);
     CREATE TABLE wallet(user TEXT PRIMARY KEY, coins INTEGER NOT NULL);
   `);
+});
+
+after(async () => {
+  db.close();
+  await api(`/v1/databases/${name}`, undefined, "DELETE", 200);
 });
 
 test("execute returns rows, columns, types, affected rows and rowid", async () => {
@@ -136,6 +141,17 @@ test("a wrong or missing token is rejected", async () => {
     await assert.rejects(c.execute("SELECT 1"), (e) => e instanceof LibsqlError && e.code === "UNAUTHORIZED");
     c.close();
   }
+});
+
+test("a dropped database is gone and its token stops working", async () => {
+  const doomed = `${name}x`;
+  const { token: t } = await api("/v1/databases", { name: doomed });
+  const c = createClient({ url: urlFor(doomed), authToken: t });
+  await c.execute("CREATE TABLE t(x)");
+  await api(`/v1/databases/${doomed}`, undefined, "DELETE", 200);
+  await assert.rejects(c.execute("SELECT 1"), (e) => e instanceof LibsqlError && e.code === "UNAUTHORIZED");
+  c.close();
+  await api(`/v1/databases/${doomed}`, undefined, "DELETE", 404);
 });
 
 test("drizzle works on top of the client", async () => {

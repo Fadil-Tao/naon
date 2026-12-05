@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -34,6 +35,7 @@ const usage = `usage: naon [-host url] [-token t] <command>
   db url <name> [-branch main]
   db gc <name> [-branch main] [-horizon bytes]
   db token <name>
+  db drop <name> [-yes]
   db shell <name> [-branch main] [-at lsn]
   shell <url> [-at lsn]
 
@@ -91,6 +93,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return cmdShell(ctx, *host, *token, rest[2:], in, out)
 	case "token":
 		return cmdToken(ctx, client, rest[2:], out)
+	case "drop":
+		return cmdDrop(ctx, client, rest[2:], in, out)
 	}
 	return errUsage
 }
@@ -112,6 +116,31 @@ func cmdCreate(ctx context.Context, client *httpapi.Client, args []string, out i
 	if d.Token != "" {
 		fmt.Fprintf(out, "token: %s (shown once, save it; naon db token %s makes a new one)\n", d.Token, d.Name)
 	}
+	return nil
+}
+
+func cmdDrop(ctx context.Context, client *httpapi.Client, args []string, in io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("drop", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	yes := fs.Bool("yes", false, "skip confirmation")
+	pos, err := positional(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	name := pos[0]
+	if !*yes {
+		fmt.Fprintf(out, "drop %s and all its branches? this deletes the data. type the name to confirm: ", name)
+		line, _ := bufio.NewReader(in).ReadString('\n')
+		if strings.TrimSpace(line) != name {
+			return errors.New("naon: not confirmed, nothing dropped")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := client.DropDatabase(ctx, name); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "dropped %s\n", name)
 	return nil
 }
 
@@ -185,7 +214,11 @@ func cmdList(ctx context.Context, client *httpapi.Client, args []string, out io.
 			}
 			branches = append(branches, name)
 		}
-		fmt.Fprintf(out, "%s\t%s\n", d.Name, strings.Join(branches, ", "))
+		name := d.Name
+		if d.Deleting {
+			name += " (dropping)"
+		}
+		fmt.Fprintf(out, "%s\t%s\n", name, strings.Join(branches, ", "))
 	}
 	return nil
 }

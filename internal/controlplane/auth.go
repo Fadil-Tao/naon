@@ -65,6 +65,9 @@ func (c *ControlPlane) RotateToken(db string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrNoDatabase, db)
 	}
+	if d.Deleting {
+		return "", fmt.Errorf("%w: %s", ErrDropping, db)
+	}
 	token, hash := newToken()
 	d.TokenHash = hash
 	c.state.Databases[db] = d

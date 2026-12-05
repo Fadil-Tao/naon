@@ -68,6 +68,18 @@ func Handler(manager *tenantmanager.Manager) http.Handler {
 		}
 		httputils.Reply(w, http.StatusCreated, TenantInfo{ID: id.String()})
 	})
+	mux.HandleFunc("DELETE /v1/tenant/{tenant}", func(w http.ResponseWriter, r *http.Request) {
+		id, err := tenantID(r)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if err := manager.DeleteTenant(r.Context(), id); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
+	})
 	mux.HandleFunc("POST /v1/tenant/{tenant}/timeline", func(w http.ResponseWriter, r *http.Request) {
 		tid, err := tenantID(r)
 		if err != nil {

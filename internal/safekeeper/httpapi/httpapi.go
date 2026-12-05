@@ -74,6 +74,18 @@ func Handler(s *server.Server) http.Handler {
 		}
 		httputils.Reply(w, http.StatusOK, struct{}{})
 	})
+	mux.HandleFunc("DELETE /v1/tenant/{tenant}", func(w http.ResponseWriter, r *http.Request) {
+		tenant, err := ids.ParseTenantID(r.PathValue("tenant"))
+		if err != nil {
+			fail(w, fmt.Errorf("%w: %w", errBadRequest, err))
+			return
+		}
+		if err := s.DeleteTenant(tenant); err != nil {
+			fail(w, err)
+			return
+		}
+		httputils.Reply(w, http.StatusOK, struct{}{})
+	})
 	mux.HandleFunc("GET /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
 		tenant, tl, err := pathIDs(r)
 		if err != nil {
@@ -125,7 +137,7 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errBadRequest), errors.Is(err, controlfile.ErrInvalid):
 		code = http.StatusBadRequest
-	case errors.Is(err, server.ErrNoTimeline):
+	case errors.Is(err, server.ErrNoTimeline), errors.Is(err, server.ErrNoTenant):
 		code = http.StatusNotFound
 	case errors.Is(err, acceptor.ErrExists):
 		code = http.StatusConflict

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
@@ -18,7 +19,10 @@ import (
 	"github.com/Fadil-Tao/naon/internal/pageserver/walreceiver"
 )
 
-const tenantsDir = "tenants"
+const (
+	tenantsDir    = "tenants"
+	deletedSuffix = ".deleted"
+)
 
 var (
 	ErrExists   = errors.New("tenantmanager: tenant already exists")
@@ -68,6 +72,13 @@ func Open(ctx context.Context, dir string, cfg Config) (*Manager, error) {
 	m := &Manager{root: root, cfg: cfg, ctx: rctx, cancel: cancel, tenants: make(map[ids.TenantID]*tenant.Tenant), receivers: make(map[receiverKey]receiver)}
 	for _, e := range entries {
 		if !e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), deletedSuffix) {
+			if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+				m.abort()
+				return nil, fmt.Errorf("tenantmanager: clean %s: %w", e.Name(), err)
+			}
 			continue
 		}
 		id, err := ids.ParseTenantID(e.Name())
@@ -131,6 +142,40 @@ func (m *Manager) DeleteTimeline(ctx context.Context, tenantID ids.TenantID, id 
 		<-rec.done
 	}
 	return t.DeleteTimeline(ctx, id)
+}
+
+func (m *Manager) DeleteTenant(ctx context.Context, id ids.TenantID) error {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return ErrStopped
+	}
+	t, ok := m.tenants[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	delete(m.tenants, id)
+	var recs []receiver
+	for k, rec := range m.receivers {
+		if k.tenant == id {
+			recs = append(recs, rec)
+			delete(m.receivers, k)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, rec := range recs {
+		rec.cancel()
+		<-rec.done
+	}
+	if err := t.Delete(ctx); err != nil {
+		m.mu.Lock()
+		m.tenants[id] = t
+		m.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) CreateTenant(ctx context.Context, id ids.TenantID) (*tenant.Tenant, error) {

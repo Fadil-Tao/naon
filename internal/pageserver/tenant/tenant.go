@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,6 +261,32 @@ func (t *Tenant) DeleteTimeline(ctx context.Context, id ids.TimelineID) error {
 		return fmt.Errorf("tenant: delete %s: %w", id, err)
 	}
 	if err := iox.SyncDir(filepath.Dir(final)); err != nil {
+		return err
+	}
+	return os.RemoveAll(gone)
+}
+
+func (t *Tenant) Delete(ctx context.Context) error {
+	t.mu.Lock()
+	t.stopped = true
+	order := slices.Clone(t.order)
+	t.mu.Unlock()
+
+	for i := len(order) - 1; i >= 0; i-- {
+		t.timelines[order[i]].Stop()
+	}
+	if st := t.dependencies.Remote; st != nil {
+		for _, id := range order {
+			if err := deleteRemote(ctx, st, remote.TimelinePath(t.id, id)); err != nil {
+				return err
+			}
+		}
+	}
+	gone := t.dir + deletedSuffix
+	if err := os.Rename(t.dir, gone); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("tenant: delete %s: %w", t.id, err)
+	}
+	if err := iox.SyncDir(filepath.Dir(t.dir)); err != nil {
 		return err
 	}
 	return os.RemoveAll(gone)

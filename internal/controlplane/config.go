@@ -46,6 +46,7 @@ type Branch struct {
 type Database struct {
 	Tenant    string            `toml:"tenant"`
 	TokenHash string            `toml:"token_hash,omitempty"`
+	Deleting  bool              `toml:"deleting,omitempty"`
 	Branches  map[string]Branch `toml:"branches"`
 }
 
@@ -104,7 +105,7 @@ func saveState(path string, st *state) error {
 func (s *state) clone() map[string]Database {
 	out := make(map[string]Database, len(s.Databases))
 	for name, d := range s.Databases {
-		out[name] = Database{Tenant: d.Tenant, Branches: maps.Clone(d.Branches)}
+		out[name] = Database{Tenant: d.Tenant, Deleting: d.Deleting, Branches: maps.Clone(d.Branches)}
 	}
 	return out
 }

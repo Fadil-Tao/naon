@@ -212,3 +212,43 @@ func TestDelete(t *testing.T) {
 		t.Fatal("unrelated timeline affected")
 	}
 }
+
+func TestDeleteTenant(t *testing.T) {
+	f := newFixture(t)
+	tenant, a, b := ids.NewTenantID(), ids.NewTimelineID(), ids.NewTimelineID()
+	other, otherTl := ids.NewTenantID(), ids.NewTimelineID()
+	for _, p := range []string{path(tenant, a), path(tenant, b), path(other, otherTl)} {
+		if code, body := f.do(t, "POST", p, create); code != http.StatusCreated {
+			t.Fatalf("create %s: %d %v", p, code, body)
+		}
+	}
+	c := client.New(f.wal, 5*time.Second)
+	defer c.Close()
+	if _, err := c.Greeting(protocol.Greeting{Tenant: tenant, Timeline: a}); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, body := f.do(t, "DELETE", "/v1/tenant/"+tenant.String(), ""); code != http.StatusOK {
+		t.Fatalf("delete tenant %d %v", code, body)
+	}
+	if _, err := c.Vote(protocol.VoteRequest{Term: 2}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("vote on a deleted tenant's timeline: %v", err)
+	}
+	for _, tl := range []ids.TimelineID{a, b} {
+		if code, _ := f.do(t, "GET", path(tenant, tl), ""); code != http.StatusNotFound {
+			t.Fatalf("status of %s after delete = %d, want 404", tl, code)
+		}
+	}
+	if code, _ := f.do(t, "DELETE", "/v1/tenant/"+tenant.String(), ""); code != http.StatusNotFound {
+		t.Fatalf("second delete = %d, want 404", code)
+	}
+	if code, _ := f.do(t, "DELETE", "/v1/tenant/xyz", ""); code != http.StatusBadRequest {
+		t.Fatalf("bad id = %d, want 400", code)
+	}
+	if code, _ := f.do(t, "GET", path(other, otherTl), ""); code != http.StatusOK {
+		t.Fatal("other tenant affected")
+	}
+	if code, body := f.do(t, "POST", path(tenant, a), create); code != http.StatusCreated {
+		t.Fatalf("recreate after delete %d %v", code, body)
+	}
+}

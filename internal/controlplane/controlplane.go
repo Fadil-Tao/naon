@@ -26,6 +26,7 @@ var (
 	ErrService     = errors.New("controlplane: service call failed")
 	ErrMainBranch  = errors.New("controlplane: main can't be deleted, drop the database instead")
 	ErrHasChildren = errors.New("controlplane: branch has child branches")
+	ErrDropping    = errors.New("controlplane: database is being dropped, run drop again to finish")
 )
 
 type ControlPlane struct {
@@ -77,6 +78,9 @@ func (c *ControlPlane) lookup(db, branch string) (ids.TenantID, ids.TimelineID, 
 
 func (c *ControlPlane) live(db, branch string) (ids.TenantID, ids.TimelineID, error) {
 	tenant, tl, b, err := c.state.resolve(db, branch)
+	if err == nil && c.state.Databases[db].Deleting {
+		err = fmt.Errorf("%w: %s is being dropped", ErrNoDatabase, db)
+	}
 	if err == nil && b.Deleting {
 		err = fmt.Errorf("%w: %s/%s is being deleted", ErrNoBranch, db, branch)
 	}
@@ -90,6 +94,9 @@ func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Databas
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d, existed := c.state.Databases[name]
+	if existed && d.Deleting {
+		return Database{}, "", fmt.Errorf("%w: %s", ErrDropping, name)
+	}
 	var token string
 	if !existed {
 		var hash string
@@ -201,6 +208,9 @@ func (c *ControlPlane) Branch(ctx context.Context, db, name, from string, at lsn
 func (c *ControlPlane) DeleteBranch(ctx context.Context, db, name string, release func()) error {
 	c.mu.Lock()
 	tenant, tl, b, err := c.state.resolve(db, name)
+	if err == nil && c.state.Databases[db].Deleting {
+		err = fmt.Errorf("%w: %s", ErrDropping, db)
+	}
 	if err == nil && name == DefaultBranch {
 		err = ErrMainBranch
 	}
@@ -235,6 +245,46 @@ func (c *ControlPlane) DeleteBranch(ctx context.Context, db, name string, releas
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.state.Databases[db].Branches, name)
+	return c.save()
+}
+
+func (c *ControlPlane) DropDatabase(ctx context.Context, name string, release func(branch string)) error {
+	c.mu.Lock()
+	d, ok := c.state.Databases[name]
+	var err error
+	if !ok {
+		err = fmt.Errorf("%w: %s", ErrNoDatabase, name)
+	}
+	if err == nil && !d.Deleting {
+		d.Deleting = true
+		c.state.Databases[name] = d
+		err = c.save()
+	}
+	branches := slices.Collect(maps.Keys(d.Branches))
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	for _, branch := range branches {
+		release(branch)
+	}
+	tenant, err := ids.ParseTenantID(d.Tenant)
+	if err != nil {
+		return err
+	}
+	if err := c.delete(ctx, c.cfg.Pageserver.HTTP+"/v1/tenant/"+tenant.String()); err != nil {
+		return err
+	}
+	for _, sk := range c.cfg.Safekeepers {
+		if err := c.delete(ctx, sk.HTTP+"/v1/tenant/"+tenant.String()); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.state.Databases, name)
 	return c.save()
 }
 

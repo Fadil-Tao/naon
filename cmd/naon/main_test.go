@@ -225,7 +225,7 @@ func TestPositional(t *testing.T) {
 
 func TestRunUsage(t *testing.T) {
 	host := server(t)
-	for _, args := range [][]string{nil, {"db"}, {"db", "drop", "x"}, {"what", "x"}, {"-bad"}, {"db", "create"},
+	for _, args := range [][]string{nil, {"db"}, {"db", "nuke", "x"}, {"db", "drop"}, {"what", "x"}, {"-bad"}, {"db", "create"},
 		{"db", "shell", "shop", "-at", "zz"}, {"db", "branch", "shop", "dev", "-at", "zz"}, {"shell"}, {"shell", "a", "b"},
 		{"-host", "http://10.0.0.5:8080", "db", "url", "shop"}, {"-host", "http://10.0.0.5:8080", "db", "shell", "shop"}} {
 		if _, err := naon(t, host, "", args...); !errors.Is(err, errUsage) {
@@ -307,5 +307,35 @@ func TestAuthFlow(t *testing.T) {
 	}
 	if _, err := naon(t, host, "SELECT 1;\n", "-token", newToken, "db", "shell", "shop"); err != nil {
 		t.Fatalf("new database token: %v", err)
+	}
+}
+
+func TestDrop(t *testing.T) {
+	host := server(t)
+	for _, name := range []string{"shop", "tmp"} {
+		if _, err := naon(t, host, "", "db", "create", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := naon(t, host, "nope\n", "db", "drop", "shop"); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("drop with the wrong name: %v", err)
+	}
+	if _, err := naon(t, host, "", "db", "drop", "shop"); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("drop with no answer: %v", err)
+	}
+	if out, err := naon(t, host, "", "db", "list"); err != nil || out != "shop\tmain\ntmp\tmain\n" {
+		t.Fatalf("list after unconfirmed drops = %q, %v", out, err)
+	}
+	if out, err := naon(t, host, "shop\n", "db", "drop", "shop"); err != nil || !strings.HasSuffix(out, "type the name to confirm: dropped shop\n") {
+		t.Fatalf("confirmed drop = %q, %v", out, err)
+	}
+	if out, err := naon(t, host, "", "db", "drop", "tmp", "-yes"); err != nil || out != "dropped tmp\n" {
+		t.Fatalf("drop -yes = %q, %v", out, err)
+	}
+	if out, err := naon(t, host, "", "db", "list"); err != nil || out != "" {
+		t.Fatalf("list after drops = %q, %v", out, err)
+	}
+	if _, err := naon(t, host, "", "db", "drop", "shop", "-yes"); err == nil || !strings.Contains(err.Error(), "unknown database") {
+		t.Fatalf("drop again: %v", err)
 	}
 }

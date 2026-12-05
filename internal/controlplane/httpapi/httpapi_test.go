@@ -339,3 +339,52 @@ func TestAdminAuth(t *testing.T) {
 		t.Fatalf("rotate unknown: %v, want 404", err)
 	}
 }
+
+func TestDropDatabase(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.create(t, "shop")
+	f.create(t, "other")
+	f.query(t, "shop", "main", "", "CREATE TABLE t(x)")
+	if _, err := f.client.CreateBranch(ctx, "shop", CreateBranchRequest{Name: "dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.client.DropDatabase(ctx, "nope"); status(err) != http.StatusNotFound {
+		t.Fatalf("drop unknown: %v, want 404", err)
+	}
+	if err := f.client.DropDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"main", "dev"} {
+		if _, err := f.client.Query(ctx, "shop", b, "", Statement{SQL: "SELECT 1"}); status(err) != http.StatusNotFound {
+			t.Fatalf("query dropped %s: %v, want 404", b, err)
+		}
+	}
+	list, err := f.client.Databases(ctx)
+	if err != nil || len(list) != 1 || list[0].Name != "other" {
+		t.Fatalf("databases after drop = %+v, %v", list, err)
+	}
+	if err := f.client.DropDatabase(ctx, "shop"); status(err) != http.StatusNotFound {
+		t.Fatalf("second drop: %v, want 404", err)
+	}
+}
+
+func TestDropNeedsAdmin(t *testing.T) {
+	f := newAuthFixture(t, "admin-secret")
+	ctx := context.Background()
+	info, err := f.client.CreateDatabase(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, token := range map[string]string{"none": "", "database token": info.Token} {
+		if err := NewClient(f.url, token).DropDatabase(ctx, "shop"); status(err) != http.StatusUnauthorized {
+			t.Fatalf("drop with %s: %v, want 401", name, err)
+		}
+	}
+	if err := f.client.DropDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if f.cp.CanQuery("shop", info.Token) {
+		t.Fatal("token of a dropped database still works")
+	}
+}

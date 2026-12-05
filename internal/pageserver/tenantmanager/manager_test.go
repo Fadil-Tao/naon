@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -499,5 +500,135 @@ func TestDeleteTimeline(t *testing.T) {
 	}
 	if err := m.DeleteTimeline(ctx, tid, rootID); err != nil {
 		t.Fatalf("delete root once childless: %v", err)
+	}
+}
+
+func TestDeleteTenant(t *testing.T) {
+	dir := t.TempDir()
+	sk, st := newFakeSafekeeper(t), newMemStorage()
+	m := open(t, dir, testConfig(sk, st))
+	ctx := context.Background()
+	tid, keep := ids.NewTenantID(), ids.NewTenantID()
+	for _, id := range []ids.TenantID{tid, keep} {
+		if _, err := m.CreateTenant(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootID, childID, keepID := ids.NewTimelineID(), ids.NewTimelineID(), ids.NewTimelineID()
+	root, err := m.CreateTimeline(tid, rootID, 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := m.Branch(ctx, tid, childID, rootID, 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := m.CreateTimeline(keep, keepID, 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range []*timeline.Timeline{root, child, kept} {
+		if err := tl.UploadAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tenantRemote := "tenants/" + tid.String() + "/"
+	if len(st.keys(tenantRemote)) == 0 {
+		t.Fatal("tenant has nothing in remote storage before delete")
+	}
+	sk.waitPolled(t, tid, rootID)
+	sk.waitPolled(t, tid, childID)
+
+	if err := m.DeleteTenant(ctx, tid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Tenant(tid); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("tenant after delete: %v, want ErrNotFound", err)
+	}
+	if got := m.TenantIDs(); len(got) != 1 || got[0] != keep {
+		t.Fatalf("tenants = %v, want only %s", got, keep)
+	}
+	if keys := st.keys(tenantRemote); len(keys) != 0 {
+		t.Fatalf("remote objects left: %v", keys)
+	}
+	if len(st.keys("tenants/"+keep.String()+"/")) == 0 {
+		t.Fatal("other tenant's remote objects removed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, tenantsDir, tid.String())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tenant dir still there: %v", err)
+	}
+	polled := sk.count(tid, childID) + sk.count(tid, rootID)
+	time.Sleep(100 * time.Millisecond)
+	if sk.count(tid, childID)+sk.count(tid, rootID) != polled {
+		t.Fatal("receivers for the deleted tenant still poll")
+	}
+	if err := m.DeleteTenant(ctx, tid); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete: %v, want ErrNotFound", err)
+	}
+
+	leftover := filepath.Join(dir, tenantsDir, ids.NewTenantID().String()+deletedSuffix)
+	if err := os.MkdirAll(filepath.Join(leftover, "timelines"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m = open(t, dir, testConfig(sk, st))
+	if _, err := m.Tenant(tid); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted tenant came back after reopen: %v", err)
+	}
+	if _, ok := m.Timeline(keep, keepID); !ok {
+		t.Fatal("other tenant missing after reopen")
+	}
+	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leftover .deleted tenant dir not cleaned: %v", err)
+	}
+}
+
+type flakyDelete struct {
+	*memStorage
+	fail atomic.Bool
+}
+
+func (s *flakyDelete) Delete(ctx context.Context, remotePath string) error {
+	if s.fail.Load() {
+		return errors.New("remote down")
+	}
+	return s.memStorage.Delete(ctx, remotePath)
+}
+
+func TestDeleteTenantRetriesAfterRemoteFailure(t *testing.T) {
+	dir := t.TempDir()
+	sk, st := newFakeSafekeeper(t), &flakyDelete{memStorage: newMemStorage()}
+	m := open(t, dir, testConfig(sk, st))
+	ctx := context.Background()
+	tid := ids.NewTenantID()
+	if _, err := m.CreateTenant(ctx, tid); err != nil {
+		t.Fatal(err)
+	}
+	tl, err := m.CreateTimeline(tid, ids.NewTimelineID(), 0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tl.UploadAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	st.fail.Store(true)
+	if err := m.DeleteTenant(ctx, tid); err == nil {
+		t.Fatal("delete succeeded with remote storage down")
+	}
+	if _, err := m.Tenant(tid); err != nil {
+		t.Fatalf("failed delete lost the tenant, a retry would 404: %v", err)
+	}
+	st.fail.Store(false)
+	if err := m.DeleteTenant(ctx, tid); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if keys := st.keys("tenants/" + tid.String() + "/"); len(keys) != 0 {
+		t.Fatalf("remote objects left: %v", keys)
+	}
+	if _, err := os.Stat(filepath.Join(dir, tenantsDir, tid.String())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tenant dir still there: %v", err)
 	}
 }

@@ -567,3 +567,105 @@ func TestGCPassthrough(t *testing.T) {
 		t.Fatalf("gc unknown branch: %v, want ErrNoBranch", err)
 	}
 }
+
+func TestDropDatabase(t *testing.T) {
+	c := newCluster(t)
+	cp := c.controlPlane(t)
+	ctx := context.Background()
+	for _, name := range []string{"shop", "other", "tmp"} {
+		if _, _, err := cp.CreateDatabase(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := writer(t, cp, "shop", "main")
+	exec(t, s, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	s.Close()
+	if _, err := cp.Branch(ctx, "shop", "dev", "main", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.DropDatabase(ctx, "nope", func(string) {}); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("drop unknown: %v, want ErrNoDatabase", err)
+	}
+
+	computes := NewComputes(cp)
+	t.Cleanup(func() { computes.Close() })
+	open := map[string]*Session{}
+	for _, b := range []string{"main", "dev"} {
+		w, err := computes.Writer("shop", b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open[b] = w
+	}
+	tenant, mainTl, _, _ := cp.state.resolve("shop", "main")
+	_, devTl, _, _ := cp.state.resolve("shop", "dev")
+	var released []string
+	release := func(b string) { released = append(released, b); computes.Drop("shop", b) }
+	if err := cp.DropDatabase(ctx, "shop", release); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Sort(released); !slices.Equal(released, []string{"dev", "main"}) {
+		t.Fatalf("released = %v, want [dev main]", released)
+	}
+	for b, w := range open {
+		if _, err := w.DB.Exec("INSERT INTO t VALUES (2)"); err == nil {
+			t.Fatalf("dropped %s compute still writes", b)
+		}
+	}
+	if _, ok := cp.Databases()["shop"]; ok {
+		t.Fatal("shop still in state")
+	}
+	for _, tl := range []ids.TimelineID{mainTl, devTl} {
+		if _, err := cp.timelineInfo(ctx, tenant, tl); !errors.Is(err, ErrService) {
+			t.Fatalf("pageserver timeline %s after drop: %v, want a 404", tl, err)
+		}
+		if _, up := cp.commitLsn(ctx, tenant, tl); up != 0 {
+			t.Fatalf("%d safekeepers still have %s", up, tl)
+		}
+	}
+	other := writer(t, cp, "other", "main")
+	exec(t, other, "CREATE TABLE u(x)")
+	other.Close()
+
+	c.Safekeepers[1].Down.Store(true)
+	if err := cp.DropDatabase(ctx, "tmp", func(string) {}); !errors.Is(err, ErrService) {
+		t.Fatalf("drop with a safekeeper down: %v, want ErrService", err)
+	}
+	reloaded, err := Open(cp.dir, cp.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Databases()["tmp"].Deleting {
+		t.Fatal("half-dropped database not marked deleting on disk")
+	}
+	if _, err := reloaded.OpenWriter("tmp", "main"); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("writer on a dropping database: %v, want ErrNoDatabase", err)
+	}
+	if _, _, err := reloaded.CreateDatabase(ctx, "tmp"); !errors.Is(err, ErrDropping) {
+		t.Fatalf("create a dropping database: %v, want ErrDropping", err)
+	}
+	if _, err := reloaded.Branch(ctx, "tmp", "dev", "main", 0); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("branch in a dropping database: %v, want ErrNoDatabase", err)
+	}
+	if err := reloaded.DeleteBranch(ctx, "tmp", "main", func() {}); !errors.Is(err, ErrDropping) {
+		t.Fatalf("delete branch in a dropping database: %v, want ErrDropping", err)
+	}
+	if _, err := reloaded.RotateToken("tmp"); !errors.Is(err, ErrDropping) {
+		t.Fatalf("rotate token of a dropping database: %v, want ErrDropping", err)
+	}
+	c.Safekeepers[1].Down.Store(false)
+	if err := reloaded.DropDatabase(ctx, "tmp", func(string) {}); err != nil {
+		t.Fatalf("resume drop: %v", err)
+	}
+	if got := slices.Sorted(maps.Keys(reloaded.Databases())); !slices.Equal(got, []string{"other"}) {
+		t.Fatalf("databases = %v, want [other]", got)
+	}
+
+	if _, _, err := reloaded.CreateDatabase(ctx, "shop"); err != nil {
+		t.Fatalf("recreate after drop: %v", err)
+	}
+	fresh := writer(t, reloaded, "shop", "main")
+	if got := ints(t, fresh, "SELECT count(*) FROM sqlite_master WHERE name = 't'"); !slices.Equal(got, []int{0}) {
+		t.Fatalf("recreated shop sees old table: %v", got)
+	}
+}

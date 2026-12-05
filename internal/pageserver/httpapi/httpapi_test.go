@@ -262,3 +262,30 @@ func mustTimeline(t *testing.T, s string) ids.TimelineID {
 	}
 	return id
 }
+
+func TestDeleteTenant(t *testing.T) {
+	f := newFixture(t)
+	tid := ids.NewTenantID().String()
+	if code := f.do(t, "POST", "/v1/tenant/"+tid, "", nil); code != 201 {
+		t.Fatalf("create tenant: %d", code)
+	}
+	if code := f.do(t, "POST", "/v1/tenant/"+tid+"/timeline", timelineBody(ids.NewTimelineID().String(), "0/100", "", ""), nil); code != 201 {
+		t.Fatalf("create timeline: %d", code)
+	}
+	if code := f.do(t, "DELETE", "/v1/tenant/"+tid, "", nil); code != 200 {
+		t.Fatalf("delete: %d, want 200", code)
+	}
+	var list []TenantInfo
+	if code := f.do(t, "GET", "/v1/tenant", "", &list); code != 200 || len(list) != 0 {
+		t.Fatalf("list after delete: %d %v", code, list)
+	}
+	if code := f.do(t, "DELETE", "/v1/tenant/"+tid, "", nil); code != 404 {
+		t.Fatalf("second delete: %d, want 404", code)
+	}
+	if code := f.do(t, "DELETE", "/v1/tenant/xyz", "", nil); code != 400 {
+		t.Fatalf("bad id: %d, want 400", code)
+	}
+	if code := f.do(t, "POST", "/v1/tenant/"+tid, "", nil); code != 201 {
+		t.Fatalf("recreate after delete: %d", code)
+	}
+}
