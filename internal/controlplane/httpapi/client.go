@@ -3,7 +3,6 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,45 +77,6 @@ func (c *Client) GC(ctx context.Context, db, branch string, horizon *uint64) (GC
 	var out GCResponse
 	err := c.do(ctx, http.MethodPost, c.BranchURL(db, branch)+"/gc", GCRequest{Horizon: horizon}, &out)
 	return out, err
-}
-
-func (c *Client) Query(ctx context.Context, db, branch, at string, st Statement) (QueryResponse, error) {
-	var out QueryResponse
-	err := c.do(ctx, http.MethodPost, c.BranchURL(db, branch)+"/query"+atQuery(at), st, &out)
-	blobs(out.Rows)
-	return out, err
-}
-
-func (c *Client) Batch(ctx context.Context, db, branch, at string, stmts []Statement) (BatchResponse, error) {
-	var out BatchResponse
-	err := c.do(ctx, http.MethodPost, c.BranchURL(db, branch)+"/batch"+atQuery(at), BatchRequest{Statements: stmts}, &out)
-	for _, r := range out.Results {
-		blobs(r.Rows)
-	}
-	return out, err
-}
-
-func atQuery(at string) string {
-	if at == "" {
-		return ""
-	}
-	return "?at=" + url.QueryEscape(at)
-}
-
-func blobs(rows [][]any) {
-	for _, row := range rows {
-		for i, v := range row {
-			m, ok := v.(map[string]any)
-			if !ok || len(m) != 1 {
-				continue
-			}
-			if s, ok := m["base64"].(string); ok {
-				if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-					row[i] = Blob(b)
-				}
-			}
-		}
-	}
 }
 
 func (c *Client) do(ctx context.Context, method, u string, body, out any) error {

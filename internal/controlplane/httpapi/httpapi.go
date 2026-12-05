@@ -1,9 +1,6 @@
 package httpapi
 
 import (
-	"context"
-	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,40 +71,8 @@ type GCResponse struct {
 	Removed []string `json:"removed"`
 }
 
-type Statement struct {
-	SQL  string `json:"sql"`
-	Args []any  `json:"args,omitempty"`
-}
-
-type Result struct {
-	Columns []string `json:"columns"`
-	Rows    [][]any  `json:"rows"`
-}
-
-type QueryResponse struct {
-	Result
-	Lsn string `json:"lsn"`
-}
-
-type BatchRequest struct {
-	Statements []Statement `json:"statements"`
-}
-
-type BatchResponse struct {
-	Results []Result `json:"results"`
-	Lsn     string   `json:"lsn"`
-}
-
-type Blob []byte
-
-func (b Blob) MarshalJSON() ([]byte, error) {
-	return json.Marshal(map[string][]byte{"base64": b})
-}
-
 var (
 	errBadRequest = errors.New("bad request")
-	errSQL        = errors.New("sql")
-	errCompute    = errors.New("compute restarted after a failed commit, retry")
 )
 
 func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) http.Handler {
@@ -216,36 +181,6 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 		}
 		httputils.Reply(w, http.StatusOK, GCResponse{Cutoff: res.Cutoff, Removed: res.Removed})
 	})
-	mux.HandleFunc("POST /v1/databases/{db}/branches/{branch}/query", func(w http.ResponseWriter, r *http.Request) {
-		var req Statement
-		if err := decode(w, r, &req); err != nil {
-			fail(w, err)
-			return
-		}
-		results, at, err := run(r, cp, computes, []Statement{req})
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		httputils.Reply(w, http.StatusOK, QueryResponse{Result: results[0], Lsn: at})
-	})
-	mux.HandleFunc("POST /v1/databases/{db}/branches/{branch}/batch", func(w http.ResponseWriter, r *http.Request) {
-		var req BatchRequest
-		if err := decode(w, r, &req); err != nil {
-			fail(w, err)
-			return
-		}
-		if len(req.Statements) == 0 {
-			fail(w, fmt.Errorf("%w: no statements", errBadRequest))
-			return
-		}
-		results, at, err := run(r, cp, computes, req.Statements)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		httputils.Reply(w, http.StatusOK, BatchResponse{Results: results, Lsn: at})
-	})
 	return admin(cp, mux)
 }
 
@@ -271,118 +206,6 @@ func databaseInfo(name string, d controlplane.Database) DatabaseInfo {
 	return info
 }
 
-func run(r *http.Request, cp *controlplane.ControlPlane, computes *controlplane.Computes, stmts []Statement) ([]Result, string, error) {
-	db, branch := r.PathValue("db"), r.PathValue("branch")
-	var s *controlplane.Session
-	if q := r.URL.Query().Get("at"); q != "" {
-		at, err := lsn.Parse(q)
-		if err != nil {
-			return nil, "", fmt.Errorf("%w: at: %w", errBadRequest, err)
-		}
-		if s, err = cp.OpenReader(db, branch, at); err != nil {
-			return nil, "", err
-		}
-		defer s.Close()
-	} else {
-		var err error
-		if s, err = computes.Writer(db, branch); err != nil {
-			return nil, "", err
-		}
-	}
-	results, err := execute(r.Context(), s.DB, stmts)
-	if err != nil {
-		if s.Err() != nil {
-			return nil, "", fmt.Errorf("%w: %w", errCompute, err)
-		}
-		return nil, "", err
-	}
-	return results, s.Lsn().String(), nil
-}
-
-func execute(ctx context.Context, db *sql.DB, stmts []Statement) ([]Result, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	results := make([]Result, 0, len(stmts))
-	for i, st := range stmts {
-		res, err := query(ctx, tx, st)
-		if err != nil {
-			if len(stmts) > 1 {
-				return nil, fmt.Errorf("statement %d: %w", i+1, err)
-			}
-			return nil, err
-		}
-		results = append(results, res)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("%w: commit: %w", errSQL, err)
-	}
-	return results, nil
-}
-
-func query(ctx context.Context, tx *sql.Tx, st Statement) (Result, error) {
-	if st.SQL == "" {
-		return Result{}, fmt.Errorf("%w: empty sql", errBadRequest)
-	}
-	args := make([]any, len(st.Args))
-	for i, a := range st.Args {
-		v, err := arg(a)
-		if err != nil {
-			return Result{}, fmt.Errorf("%w: args[%d]: %w", errBadRequest, i, err)
-		}
-		args[i] = v
-	}
-	rows, err := tx.QueryContext(ctx, st.SQL, args...)
-	if err != nil {
-		return Result{}, fmt.Errorf("%w: %w", errSQL, err)
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return Result{}, fmt.Errorf("%w: %w", errSQL, err)
-	}
-	res := Result{Columns: cols, Rows: [][]any{}}
-	for rows.Next() {
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return Result{}, fmt.Errorf("%w: %w", errSQL, err)
-		}
-		for i, v := range vals {
-			if b, ok := v.([]byte); ok {
-				vals[i] = Blob(b)
-			}
-		}
-		res.Rows = append(res.Rows, vals)
-	}
-	if err := rows.Err(); err != nil {
-		return Result{}, fmt.Errorf("%w: %w", errSQL, err)
-	}
-	return res, nil
-}
-
-func arg(v any) (any, error) {
-	switch x := v.(type) {
-	case nil, string, bool:
-		return x, nil
-	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return i, nil
-		}
-		return x.Float64()
-	case map[string]any:
-		if s, ok := x["base64"].(string); ok && len(x) == 1 {
-			return base64.StdEncoding.DecodeString(s)
-		}
-	}
-	return nil, fmt.Errorf("unsupported value %v, want null, bool, number, string or {\"base64\": ...}", v)
-}
-
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.UseNumber()
@@ -395,13 +218,13 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 func fail(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, errCompute), errors.Is(err, controlplane.ErrClosed), errors.Is(err, proposer.ErrNoQuorum):
+	case errors.Is(err, controlplane.ErrClosed), errors.Is(err, proposer.ErrNoQuorum):
 		code = http.StatusServiceUnavailable
 	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
 		code = http.StatusNotFound
 	case errors.Is(err, controlplane.ErrExists), errors.Is(err, controlplane.ErrHasChildren), errors.Is(err, controlplane.ErrDropping):
 		code = http.StatusConflict
-	case errors.Is(err, errBadRequest), errors.Is(err, errSQL), errors.Is(err, controlplane.ErrMainBranch),
+	case errors.Is(err, errBadRequest), errors.Is(err, controlplane.ErrMainBranch),
 		errors.Is(err, controlplane.ErrBadName), errors.Is(err, controlplane.ErrUnaligned):
 		code = http.StatusBadRequest
 	case errors.Is(err, controlplane.ErrService):

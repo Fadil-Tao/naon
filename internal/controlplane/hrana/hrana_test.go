@@ -471,3 +471,30 @@ func TestTokenAuth(t *testing.T) {
 		t.Fatalf("Go client with the database token: %v", err)
 	}
 }
+
+func TestComputeRestartsAfterFencing(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), closeReq())
+
+	other, err := f.cp.OpenWriter("demo", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.DB.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+
+	r := f.send(t, host, nil, nil, exec("INSERT INTO t VALUES (2)"), closeReq())
+	if r.Status == http.StatusOK && r.Results[0].Type == "ok" {
+		t.Fatalf("write on a fenced compute succeeded: %+v", r)
+	}
+	r = f.send(t, host, nil, nil, exec("INSERT INTO t VALUES (3)"), exec("SELECT group_concat(x) FROM t"), closeReq())
+	if r.Status != http.StatusOK {
+		t.Fatalf("after fencing = %+v", r)
+	}
+	if got, _ := stmtResult(t, r.Results[1]).Rows[0][0].Go(); got != "1,3" {
+		t.Fatalf("rows = %v, want 1,3", got)
+	}
+}
