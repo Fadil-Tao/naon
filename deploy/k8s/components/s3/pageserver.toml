@@ -1,0 +1,16 @@
+listen_pg_addr   = "0.0.0.0:64000"
+listen_http_addr = "0.0.0.0:9898"
+# demo-sized: flush layers early so `naon db gc` has something to remove
+checkpoint_distance = 1048576
+checkpoint_timeout  = "30s"
+gc_horizon          = 1048576
+safekeepers = [
+  { addr = "safekeeper-0.safekeeper:5454", http = "http://safekeeper-0.safekeeper:7676" },
+  { addr = "safekeeper-1.safekeeper:5454", http = "http://safekeeper-1.safekeeper:7676" },
+  { addr = "safekeeper-2.safekeeper:5454", http = "http://safekeeper-2.safekeeper:7676" },
+]
+[remote_storage]
+endpoint       = "s3:8333"
+bucket_name    = "naon"
+bucket_region  = "us-east-1"
+use_ssl        = false

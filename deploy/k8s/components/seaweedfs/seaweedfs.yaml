@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+spec:
+  selector:
+    app: s3
+  ports:
+    - name: s3
+      port: 8333
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s3
+spec:
+  serviceName: s3
+  replicas: 1
+  selector:
+    matchLabels:
+      app: s3
+  template:
+    metadata:
+      labels:
+        app: s3
+    spec:
+      # SeaweedFS reads S3_PORT and friends as flags; the Service named s3
+      # would inject S3_PORT=tcp://... otherwise.
+      enableServiceLinks: false
+      containers:
+        - name: seaweedfs
+          image: chrislusf/seaweedfs:4.56
+          args:
+            - mini
+            - -dir=/data
+            - -bucket=naon
+            - -webdav=false
+            - -admin.ui=false
+            - -admin.allowInsecureBind=false
+            - -s3.port.iceberg=0
+            - -s3.port.lance=0
+            - -master.telemetry=false
+          envFrom:
+            - secretRef:
+                name: naon-s3
+          ports:
+            - name: s3
+              containerPort: 8333
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+# SeaweedFS also listens on master, filer and volume ports without auth.
+# Only the pageserver may talk to it, and only on the S3 port. Enforced
+# where the CNI supports NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: s3
+spec:
+  podSelector:
+    matchLabels:
+      app: s3
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: pageserver
+      ports:
+        - port: 8333

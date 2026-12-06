@@ -62,6 +62,9 @@ Point your app's container at it:
 
 `docker compose run --rm e2e` runs the client tests this way.
 
+Compose also runs SeaweedFS as the S3 store. The pageserver uploads its layers there
+(the `IN S3` column of `naon db show`); set `NAON_S3_SECRET` to change its key.
+
 `authToken` is the database token from `naon db create` (`naon db token shop` makes a
 new one); it works on every branch of that database. Tokens travel as plain HTTP
 headers, so put a TLS proxy in front of naon on any shared network.
@@ -69,20 +72,55 @@ headers, so put a TLS proxy in front of naon on any shared network.
 ## Kubernetes
 
 `deploy/k8s` is plain kustomize and works on any cluster (kind, k3s, minikube, …).
-It runs 3 safekeepers, a pageserver and the control plane as StatefulSets, each with
-a volume from the cluster's default StorageClass.
+The base runs 3 safekeepers, a pageserver and the control plane as StatefulSets, each
+with a volume from the cluster's default StorageClass. `deploy/k8s/kustomization.yaml`
+adds three components on top:
+
+| Component | What it adds | Needs |
+| --- | --- | --- |
+| `components/s3` | pageserver uploads layers to S3 | Secret `naon-s3` |
+| `components/seaweedfs` | an in-cluster S3 (SeaweedFS) for trying naon out | Secret `naon-s3` |
+| `components/ingress` | HTTPS for `*.naon.internal` through your ingress controller | Secret `naon-tls` |
 
 ```bash
 docker build -t naon:dev .
 kind load docker-image naon:dev          # k3s: docker save naon:dev | sudo k3s ctr images import -
                                          # minikube: minikube image load naon:dev
-kubectl apply -k deploy/k8s
+kubectl create namespace naon
 kubectl -n naon create secret generic naon-admin --from-literal=token="$(openssl rand -hex 32)"
-kubectl -n naon port-forward svc/controlplane 8080   # then use http://shop.localhost:8080
+kubectl -n naon create secret generic naon-s3 \
+  --from-literal=AWS_ACCESS_KEY_ID=naon --from-literal=AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
+kubectl -n naon create secret tls naon-tls --cert=tls.crt --key=tls.key
+kubectl apply -k deploy/k8s
 ```
 
-For apps inside the cluster, add this line to the `.:53` block of the cluster's CoreDNS
-config so `*.naon.internal` resolves to the control plane:
+`kubectl apply -k deploy/k8s/base` deploys without S3 and ingress.
+
+**S3.** For real S3, remove `components/seaweedfs` from `kustomization.yaml`, set
+`endpoint`, `bucket_name`, `bucket_region` and `use_ssl` in
+`components/s3/pageserver.toml`, and put the real keys in `naon-s3`. SeaweedFS is
+meant for trying naon out; its NetworkPolicy lets only the pageserver reach it.
+
+If the pageserver volume is lost, start the pageserver on a fresh volume and attach
+each database's tenant again; it downloads the layers from S3 and replays the rest
+of the WAL from the safekeepers:
+
+```bash
+for t in $(kubectl -n naon exec controlplane-0 -- grep -o 'tenant = "[0-9a-f]*"' /data/state.toml | cut -d'"' -f2); do
+  kubectl -n naon exec pageserver-0 -- wget -qO- --post-data= http://localhost:9898/v1/tenant/$t
+done
+```
+
+**TLS.** `naon-tls` holds a certificate for `*.naon.internal` and `naon.internal`, from
+your internal CA or cert-manager. Point wildcard DNS for `*.naon.internal` at the
+ingress controller, then use `https://shop.naon.internal` from apps and
+`naon login https://naon.internal` from the CLI. Clients must trust the CA:
+`NODE_EXTRA_CA_CERTS=ca.crt` for Node, `SSL_CERT_FILE` for the `naon` CLI. Most
+controllers still route plain HTTP on port 80 too; turn on their HTTP-to-HTTPS
+redirect so tokens never travel unencrypted.
+
+**Apps inside the cluster.** Add a rewrite to the `.:53` block of the cluster's CoreDNS
+config so `*.naon.internal` resolves inside the cluster:
 
 ```bash
 kubectl -n kube-system get cm coredns -o yaml \
@@ -91,9 +129,12 @@ kubectl -n kube-system get cm coredns -o yaml \
 kubectl -n kube-system rollout restart deploy/coredns
 ```
 
-Apps then use `http://shop.naon.internal:8080`. From outside the cluster,
-`kubectl apply -f deploy/k8s/ingress.yaml` routes `*.naon.internal` through your
-ingress controller (point wildcard DNS for it at the ingress).
+Apps then use `http://shop.naon.internal:8080`, straight to the control plane. To keep
+HTTPS inside the cluster too, rewrite to your ingress controller's Service instead
+(for example `traefik.traefik.svc.cluster.local.`) and use `https://shop.naon.internal`.
+
+Without an ingress, `kubectl -n naon port-forward svc/controlplane 8080` and
+`http://shop.localhost:8080` work from your machine.
 
 ## Status
 
@@ -101,7 +142,8 @@ Works: create and drop databases, branch at any LSN, delete branches, time-trave
 (`naon db shell shop -at 0/4220`), interactive transactions, quorum commits, writer
 fencing, S3 upload, pageserver GC (`naon db gc shop`), admin and database tokens.
 
-Missing: L0→L1 compaction, time-based retention, stopping idle computes, TLS.
+Missing: L0→L1 compaction, time-based retention, stopping idle computes, native TLS
+(use an ingress).
 Not for production.
 
 ## Layout

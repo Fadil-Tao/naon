@@ -1,0 +1,12 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pageserver
+spec:
+  template:
+    spec:
+      containers:
+        - name: pageserver
+          envFrom:
+            - secretRef:
+                name: naon-s3

@@ -2,8 +2,10 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: naon
-  namespace: naon
 spec:
+  tls:
+    - hosts: ["*.naon.internal", "naon.internal"]
+      secretName: naon-tls
   rules:
     - host: "*.naon.internal"
       http:
