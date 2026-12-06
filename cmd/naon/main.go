@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -38,9 +39,13 @@ const usage = `usage: naon [-host url] [-token t] <command>
   db drop <name> [-yes]
   db shell <name> [-branch main] [-at lsn]
   shell <url> [-at lsn]
+  login [url]       check the admin token and save it with the url
+  logout
 
 -token (or NAON_TOKEN) is the admin token, or a database token for shell.
--host defaults to NAON_HOST, or ` + defaultHost + ` when unset. It must be a
+Without either, the token saved by login is used for its own host only.
+-host defaults to NAON_HOST, then the host saved by login, then
+` + defaultHost + `. It must be a
 hostname, not an IP: database URLs put the branch and name in front of it,
 like http://preview--shop.localhost:8080.
 `
@@ -63,19 +68,34 @@ func main() {
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	global := flag.NewFlagSet("naon", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
-	host := global.String("host", envOr("NAON_HOST", defaultHost), "control plane URL")
-	token := global.String("token", os.Getenv("NAON_TOKEN"), "admin or database token")
+	hostFlag := global.String("host", "", "control plane URL")
+	tokenFlag := global.String("token", "", "admin or database token")
 	if err := global.Parse(args); err != nil {
 		return fmt.Errorf("%w: %w", errUsage, err)
 	}
+	saved, err := loadLogin()
+	if err != nil {
+		return err
+	}
+	host := cmp.Or(*hostFlag, os.Getenv("NAON_HOST"), saved.Host, defaultHost)
+	explicit := cmp.Or(*tokenFlag, os.Getenv("NAON_TOKEN"))
+	token := cmp.Or(explicit, saved.tokenFor(host))
+
 	rest := global.Args()
-	if len(rest) >= 1 && rest[0] == "shell" {
-		return cmdShellURL(ctx, *token, rest[1:], in, out)
+	if len(rest) >= 1 {
+		switch rest[0] {
+		case "login":
+			return cmdLogin(ctx, host, explicit, rest[1:], in, out)
+		case "logout":
+			return cmdLogout(rest[1:], out)
+		case "shell":
+			return cmdShellURL(ctx, explicit, saved, rest[1:], in, out)
+		}
 	}
 	if len(rest) < 2 || rest[0] != "db" {
 		return errUsage
 	}
-	client := httpapi.NewClient(*host, *token)
+	client := httpapi.NewClient(host, token)
 	switch rest[1] {
 	case "create":
 		return cmdCreate(ctx, client, rest[2:], out)
@@ -86,11 +106,11 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "show":
 		return cmdShow(ctx, client, rest[2:], out)
 	case "url":
-		return cmdURL(*host, rest[2:], out)
+		return cmdURL(host, rest[2:], out)
 	case "gc":
 		return cmdGC(ctx, client, rest[2:], out)
 	case "shell":
-		return cmdShell(ctx, *host, *token, rest[2:], in, out)
+		return cmdShell(ctx, host, token, rest[2:], in, out)
 	case "token":
 		return cmdToken(ctx, client, rest[2:], out)
 	case "drop":
@@ -326,7 +346,7 @@ func cmdShell(ctx context.Context, host, token string, args []string, in io.Read
 	return startShell(ctx, u, *at, token, in, out)
 }
 
-func cmdShellURL(ctx context.Context, token string, args []string, in io.Reader, out io.Writer) error {
+func cmdShellURL(ctx context.Context, token string, saved savedLogin, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	at := fs.String("at", "", "read-only at this LSN")
@@ -334,7 +354,7 @@ func cmdShellURL(ctx context.Context, token string, args []string, in io.Reader,
 	if err != nil {
 		return err
 	}
-	return startShell(ctx, pos[0], *at, token, in, out)
+	return startShell(ctx, pos[0], *at, cmp.Or(token, saved.tokenFor(pos[0])), in, out)
 }
 
 func startShell(ctx context.Context, u, at, token string, in io.Reader, out io.Writer) error {
@@ -383,13 +403,6 @@ func checkLsn(s string) error {
 		return fmt.Errorf("%w: -at: %w", errUsage, err)
 	}
 	return nil
-}
-
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
 }
 
 func dash(s string) string {

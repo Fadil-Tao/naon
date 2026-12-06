@@ -22,13 +22,18 @@ naon CLI ───────────────────────�
 ```bash
 docker compose up -d --wait
 go install ./cmd/naon
-export NAON_TOKEN=naon-dev                # compose's admin token; set NAON_ADMIN_TOKEN to change it
+naon login                               # admin token: naon-dev (compose's; set NAON_ADMIN_TOKEN to change it)
 
 naon db create shop                      # prints the database token once
 naon db branch shop preview
 naon db shell shop -branch preview      # BEGIN/COMMIT work; .help for commands
 naon db url shop -branch preview        # http://preview--shop.localhost:8080
 ```
+
+`naon login` checks the token and saves it with the host in `~/.config/naon/login.toml`
+(mode 0600); `naon login http://other:8080` targets another control plane, and
+`naon logout` removes it. `-host`/`-token` and `NAON_HOST`/`NAON_TOKEN` still override
+it, and the saved token is only ever sent to the host it was saved for.
 
 ## Use from an app
 
