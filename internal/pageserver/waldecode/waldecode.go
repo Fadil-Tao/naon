@@ -32,7 +32,8 @@ func PageOf(k key.Key) (uint32, bool) {
 }
 
 type SQLite struct {
-	d *walrecord.Decoder
+	d       *walrecord.Decoder
+	pending []walrecord.TxnPart
 }
 
 var _ Decoder = (*SQLite)(nil)
@@ -48,31 +49,50 @@ func NewSQLite(start lsn.Lsn) (*SQLite, error) {
 func (s *SQLite) Feed(b []byte) { s.d.Feed(b) }
 func (s *SQLite) Lsn() lsn.Lsn  { return s.d.Lsn() }
 
+// Next returns one batch per committed transaction. TxnParts are held until
+// their Commit and stamped at the Commit's LSN, so no LSN shows half a
+// transaction, and batches only end on commit boundaries: a receiver that
+// restarts from its last batch reads the parts again.
 func (s *SQLite) Next() (Batch, bool, error) {
-	rec, ok, err := s.d.Next()
-	if err != nil || !ok {
-		return Batch{}, ok, err
-	}
-	b := Batch{EndLsn: rec.End}
-	switch r := rec.Rec.(type) {
-	case walrecord.PageImage:
-		b.Puts = []inmemory.Put{imagePut(r, rec.End)}
-	case walrecord.PagePatch:
-		b.Puts = []inmemory.Put{patchPut(r, rec.End)}
-	case walrecord.Commit:
-		b.Commit = true
-	case walrecord.Transaction:
-		for _, img := range r.Images {
-			b.Puts = append(b.Puts, imagePut(img, rec.End))
+	for {
+		rec, ok, err := s.d.Next()
+		if err != nil || !ok {
+			return Batch{}, ok, err
 		}
-		for _, p := range r.Patches {
-			b.Puts = append(b.Puts, patchPut(p, rec.End))
+		switch r := rec.Rec.(type) {
+		case walrecord.TxnPart:
+			s.pending = append(s.pending, r)
+		case walrecord.Abort:
+			s.pending = nil
+			return Batch{EndLsn: rec.End}, true, nil
+		case walrecord.Commit:
+			b := Batch{EndLsn: rec.End, Commit: true}
+			for _, p := range s.pending {
+				b.Puts = appendTxn(b.Puts, walrecord.Transaction(p), rec.End)
+			}
+			s.pending = nil
+			return b, true, nil
+		case walrecord.Transaction:
+			s.pending = nil
+			return Batch{EndLsn: rec.End, Commit: true, Puts: appendTxn(nil, r, rec.End)}, true, nil
+		case walrecord.PageImage:
+			return Batch{EndLsn: rec.End, Puts: []inmemory.Put{imagePut(r, rec.End)}}, true, nil
+		case walrecord.PagePatch:
+			return Batch{EndLsn: rec.End, Puts: []inmemory.Put{patchPut(r, rec.End)}}, true, nil
+		default:
+			return Batch{}, false, fmt.Errorf("waldecode: unexpected record %T", r)
 		}
-		b.Commit = true
-	default:
-		return Batch{}, false, fmt.Errorf("waldecode: unexpected record %T", r)
 	}
-	return b, true, nil
+}
+
+func appendTxn(puts []inmemory.Put, t walrecord.Transaction, at lsn.Lsn) []inmemory.Put {
+	for _, img := range t.Images {
+		puts = append(puts, imagePut(img, at))
+	}
+	for _, p := range t.Patches {
+		puts = append(puts, patchPut(p, at))
+	}
+	return puts
 }
 
 func imagePut(r walrecord.PageImage, at lsn.Lsn) inmemory.Put {

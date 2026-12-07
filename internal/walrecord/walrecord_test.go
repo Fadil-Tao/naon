@@ -29,21 +29,29 @@ func randPatch(r *rand.Rand) PagePatch {
 	return p
 }
 
+func randTransaction(r *rand.Rand) Transaction {
+	var t Transaction
+	for i := r.Intn(4); i > 0; i-- {
+		t.Images = append(t.Images, randImage(r))
+	}
+	for i := r.Intn(4); i > 0; i-- {
+		t.Patches = append(t.Patches, randPatch(r))
+	}
+	return t
+}
+
 func randRecord(r *rand.Rand) Record {
-	switch r.Intn(4) {
+	switch r.Intn(6) {
 	case 0:
 		return randImage(r)
 	case 1:
 		return randPatch(r)
 	case 2:
-		var t Transaction
-		for i := r.Intn(4); i > 0; i-- {
-			t.Images = append(t.Images, randImage(r))
-		}
-		for i := r.Intn(4); i > 0; i-- {
-			t.Patches = append(t.Patches, randPatch(r))
-		}
-		return t
+		return randTransaction(r)
+	case 3:
+		return TxnPart(randTransaction(r))
+	case 4:
+		return Abort{}
 	default:
 		return Commit{TxnID: r.Uint64(), Timestamp: r.Int63() - r.Int63()}
 	}
@@ -68,6 +76,12 @@ func equal(a, b Record) bool {
 	case Commit:
 		y, ok := b.(Commit)
 		return ok && x == y
+	case Abort:
+		_, ok := b.(Abort)
+		return ok
+	case TxnPart:
+		y, ok := b.(TxnPart)
+		return ok && equal(Transaction(x), Transaction(y))
 	case Transaction:
 		y, ok := b.(Transaction)
 		if !ok || len(x.Images) != len(y.Images) || len(x.Patches) != len(y.Patches) {

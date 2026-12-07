@@ -14,6 +14,7 @@ import (
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/pageservice"
 	"github.com/Fadil-Tao/naon/internal/safekeeper/client"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 const (
@@ -65,10 +66,22 @@ func (c *ControlPlane) OpenWriter(db, branch string) (*Session, error) {
 		s.Close()
 		return nil, fmt.Errorf("controlplane: elect %s/%s: %w", db, branch, err)
 	}
+	// A writer that died mid-transaction may have left TxnParts without a
+	// Commit; the Abort tells the pageserver to drop them.
+	abort, err := walrecord.Append(nil, walrecord.Abort{})
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	start, err := p.Write(abort)
+	if err != nil {
+		s.Close()
+		return nil, fmt.Errorf("controlplane: abort unfinished transactions on %s/%s: %w", db, branch, err)
+	}
 	pages := pageservice.NewClient(c.cfg.Pageserver.Addr, pageTimeout, tenant, tl)
 	s.closers = append(s.closers, pages.Close)
 	name := fmt.Sprintf("naon-%s-%s-%d", db, branch, sessionSeq.Add(1))
-	d, err := pagestore.Open(name, p, pages, p.CommitLsn())
+	d, err := pagestore.Open(name, p, pages, start)
 	if err != nil {
 		s.Close()
 		return nil, err

@@ -16,8 +16,11 @@ import (
 
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
 	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/compute/proposer"
 	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/safekeeper/client"
 	skhttp "github.com/Fadil-Tao/naon/internal/safekeeper/httpapi"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 type cluster struct {
@@ -667,5 +670,60 @@ func TestDropDatabase(t *testing.T) {
 	fresh := writer(t, reloaded, "shop", "main")
 	if got := ints(t, fresh, "SELECT count(*) FROM sqlite_master WHERE name = 't'"); !slices.Equal(got, []int{0}) {
 		t.Fatalf("recreated shop sees old table: %v", got)
+	}
+}
+
+func TestNewWriterDropsUnfinishedTransaction(t *testing.T) {
+	cp := newCluster(t).controlPlane(t)
+	if _, _, err := cp.CreateDatabase(context.Background(), "shop"); err != nil {
+		t.Fatal(err)
+	}
+	w := writer(t, cp, "shop", "main")
+	exec(t, w, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	w.Close()
+
+	// A writer that dies after two parts of a big transaction, before its Commit.
+	tenant, tl, err := cp.lookup("shop", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sks []proposer.Safekeeper
+	for _, sk := range cp.cfg.Safekeepers {
+		cl := client.New(sk.Addr, safekeeperTimeout)
+		defer cl.Close()
+		sks = append(sks, cl)
+	}
+	dead := proposer.New(tenant, tl, sks)
+	if err := dead.Elect(); err != nil {
+		t.Fatal(err)
+	}
+	garbage := walrecord.TxnPart{Images: []walrecord.PageImage{{Page: 1, Data: make([]byte, 8192)}, {Page: 2, Data: make([]byte, 8192)}}}
+	orphan, err := walrecord.Append(nil, garbage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orphan, err = walrecord.Append(orphan, garbage); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dead.Write(orphan); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	s := writer(t, cp, "shop", "main")
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("opening after the dead writer took %s", took)
+	}
+	exec(t, s, "INSERT INTO t VALUES (2)")
+	if got := ints(t, s, "SELECT x FROM t ORDER BY x"); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("rows = %v, want [1 2]", got)
+	}
+	r := reader(t, cp, "shop", "main", s.Lsn())
+	if got := ints(t, r, "SELECT x FROM t ORDER BY x"); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("rows read back from the pageserver = %v, want [1 2]", got)
+	}
+	var check string
+	if err := r.DB.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity_check = %q, %v", check, err)
 	}
 }

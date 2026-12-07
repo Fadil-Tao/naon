@@ -8,12 +8,17 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 const mergeGap = 8
+
+// maxWrite caps one WAL write. A transaction bigger than this goes out as
+// TxnPart chunks and a Commit, each write holding whole records only.
+var maxWrite = 8 << 20
 
 var (
 	ErrBroken    = errors.New("pagestore: database is broken after a failed commit")
@@ -37,6 +42,7 @@ type storage struct {
 	pages         map[uint32][]byte
 	dirty         map[uint32][]byte
 	commitLsn     lsn.Lsn
+	txnID         uint64
 	broken        error
 }
 
@@ -147,11 +153,7 @@ func (s *storage) sync() error {
 		return err
 	}
 	if len(tx.Images)+len(tx.Patches) > 0 {
-		rec, err := walrecord.Append(nil, tx)
-		if err != nil {
-			return err
-		}
-		end, err := s.wal.Write(rec)
+		end, err := s.writeTxn(tx)
 		if err != nil {
 			s.broken = fmt.Errorf("%w: %w", ErrBroken, err)
 			return s.broken
@@ -167,6 +169,68 @@ func (s *storage) sync() error {
 	s.committedSize = s.size
 	clear(s.dirty)
 	return nil
+}
+
+func (s *storage) writeTxn(tx walrecord.Transaction) (lsn.Lsn, error) {
+	if rec, err := walrecord.Append(nil, tx); err == nil && len(rec) <= maxWrite {
+		return s.wal.Write(rec)
+	}
+	var buf []byte
+	var part walrecord.TxnPart
+	size := 0
+	flush := func() error {
+		if len(part.Images)+len(part.Patches) == 0 {
+			return nil
+		}
+		var err error
+		if buf, err = walrecord.Append(buf, part); err != nil {
+			return err
+		}
+		part, size = walrecord.TxnPart{}, 0
+		if len(buf) >= maxWrite/2 {
+			_, err = s.wal.Write(buf)
+			buf = nil
+		}
+		return err
+	}
+	add := func(n int) error {
+		if size+n > maxWrite/2 {
+			return flush()
+		}
+		return nil
+	}
+	for _, img := range tx.Images {
+		if err := add(len(img.Data)); err != nil {
+			return 0, err
+		}
+		part.Images = append(part.Images, img)
+		size += len(img.Data)
+	}
+	for _, p := range tx.Patches {
+		n := patchSize(p)
+		if err := add(n); err != nil {
+			return 0, err
+		}
+		part.Patches = append(part.Patches, p)
+		size += n
+	}
+	if err := flush(); err != nil {
+		return 0, err
+	}
+	s.txnID++
+	buf, err := walrecord.Append(buf, walrecord.Commit{TxnID: s.txnID, Timestamp: time.Now().UnixNano()})
+	if err != nil {
+		return 0, err
+	}
+	return s.wal.Write(buf)
+}
+
+func patchSize(p walrecord.PagePatch) int {
+	n := 8
+	for _, r := range p.Ranges {
+		n += 8 + len(r.Data)
+	}
+	return n
 }
 
 func (s *storage) transaction() (walrecord.Transaction, error) {

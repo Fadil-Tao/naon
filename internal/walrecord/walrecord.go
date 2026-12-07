@@ -22,6 +22,8 @@ const (
 	KindPagePatch   Kind = 2
 	KindCommit      Kind = 3
 	KindTransaction Kind = 4
+	KindTxnPart     Kind = 5
+	KindAbort       Kind = 6
 )
 
 var (
@@ -62,10 +64,19 @@ type Transaction struct {
 	Patches []PagePatch
 }
 
+// TxnPart is one chunk of a transaction too big for a single record. The
+// Commit after the last chunk ends it.
+type TxnPart Transaction
+
+// Abort marks a new writer taking over: unfinished parts before it are dropped.
+type Abort struct{}
+
 func (PageImage) Kind() Kind   { return KindPageImage }
 func (PagePatch) Kind() Kind   { return KindPagePatch }
 func (Commit) Kind() Kind      { return KindCommit }
 func (Transaction) Kind() Kind { return KindTransaction }
+func (TxnPart) Kind() Kind     { return KindTxnPart }
+func (Abort) Kind() Kind       { return KindAbort }
 
 func (r PageImage) appendBody(b []byte) []byte {
 	b = binary.BigEndian.AppendUint32(b, r.Page)
@@ -101,6 +112,10 @@ func (r Transaction) appendBody(b []byte) []byte {
 	}
 	return b
 }
+
+func (r TxnPart) appendBody(b []byte) []byte { return Transaction(r).appendBody(b) }
+
+func (Abort) appendBody(b []byte) []byte { return b }
 
 func padding(n int) int { return (Align - n%Align) % Align }
 
@@ -284,6 +299,14 @@ func decodeBody(k Kind, body []byte) (Record, error) {
 			return nil, err
 		}
 		rec = t
+	case KindTxnPart:
+		t, err := r.transaction()
+		if err != nil {
+			return nil, err
+		}
+		rec = TxnPart(t)
+	case KindAbort:
+		rec = Abort{}
 	default:
 		return nil, fmt.Errorf("unknown kind %d", k)
 	}

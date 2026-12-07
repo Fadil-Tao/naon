@@ -192,6 +192,45 @@ func TestReopenFromTimeline(t *testing.T) {
 	}
 }
 
+func TestBigTransactionThroughTimeline(t *testing.T) {
+	const start = lsn.Lsn(0x100)
+	wal := newFakeWAL(start)
+	db := openDB(t, t.Name()+"-writer", wal, newFake(), start)
+	exec(t, db,
+		"CREATE TABLE t(x INTEGER PRIMARY KEY, pad BLOB)",
+		"INSERT INTO t SELECT value, randomblob(300) FROM generate_series(1, 60000)",
+	)
+	end := db.CommitLsn()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if wal.count() < 4 {
+		t.Fatalf("%d WAL writes, want the 18 MiB insert in several", wal.count())
+	}
+
+	tl := newTimeline(t, start)
+	half := &fakeWAL{writes: wal.writes[:wal.count()-1]}
+	ingest(t, tl, half, start)
+	createEnd := start + lsn.Lsn(len(wal.writes[0]))
+	if tl.LastRecordLsn() != createEnd {
+		t.Fatalf("timeline at %s with the insert's last write missing, want %s (before the insert)", tl.LastRecordLsn(), createEnd)
+	}
+
+	tl = newTimeline(t, start)
+	ingest(t, tl, wal, start)
+	if tl.LastRecordLsn() != end {
+		t.Fatalf("timeline at %s, want %s", tl.LastRecordLsn(), end)
+	}
+	reader := openDB(t, t.Name()+"-reader", newFakeWAL(end), timelinePages{tl}, end)
+	if got := ints(t, reader, "SELECT count(*) FROM t UNION ALL SELECT sum(x) FROM t"); !slices.Equal(got, []int{60000, 1800030000}) {
+		t.Fatalf("count, sum = %v", got)
+	}
+	var check string
+	if err := reader.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity_check = %q, %v", check, err)
+	}
+}
+
 func TestFailedCommitBreaksDatabase(t *testing.T) {
 	wal := newFakeWAL(0x100)
 	wal.fail[2] = errors.New("proposer: no quorum")

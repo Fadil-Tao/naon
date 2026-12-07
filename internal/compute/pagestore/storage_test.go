@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 
@@ -328,20 +329,100 @@ func TestStorageBrokenAfterFailedWrite(t *testing.T) {
 	}
 }
 
-func TestStorageTooLargeIsNotBroken(t *testing.T) {
+func decodeWrite(t *testing.T, data []byte) []walrecord.Record {
+	t.Helper()
+	d, err := walrecord.NewDecoder(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Feed(data)
+	var recs []walrecord.Record
+	for {
+		rec, ok, err := d.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		recs = append(recs, rec.Rec)
+	}
+	if d.Pending() != 0 {
+		t.Fatalf("write ends %d bytes into a record", d.Pending())
+	}
+	return recs
+}
+
+func TestStorageBigTransactionIsChunked(t *testing.T) {
 	wal := newFakeWAL(0x100)
 	s := newTestStorage(t, wal)
 	for no := uint32(1); no <= 300; no++ {
 		mustWrite(t, s, no, filled(65536, byte(no)))
 	}
-	if err := s.sync(); !errors.Is(err, walrecord.ErrTooLarge) {
-		t.Fatalf("sync: %v, want ErrTooLarge", err)
+	if err := s.sync(); err != nil {
+		t.Fatalf("sync of a %d MiB transaction: %v", 300*65536>>20, err)
 	}
-	if err := s.truncate(0); err != nil {
-		t.Fatalf("storage broken after a too-large transaction: %v", err)
+	if wal.count() < 3 {
+		t.Fatalf("%d WAL writes, want the transaction split into several", wal.count())
 	}
-	if err := s.sync(); err != nil || wal.count() != 0 {
-		t.Fatalf("sync after truncate = %v with %d writes", err, wal.count())
+	var pages []uint32
+	var last walrecord.Record
+	for i, w := range wal.writes {
+		if len(w) > maxWrite {
+			t.Fatalf("write %d is %d bytes, over %d", i, len(w), maxWrite)
+		}
+		for _, rec := range decodeWrite(t, w) {
+			if _, done := last.(walrecord.Commit); done {
+				t.Fatalf("record %T after the Commit", rec)
+			}
+			switch r := rec.(type) {
+			case walrecord.TxnPart:
+				pages = append(pages, imagePages(walrecord.Transaction(r))...)
+			case walrecord.Commit:
+				if r.TxnID == 0 || r.Timestamp == 0 {
+					t.Fatalf("commit %+v has no id or timestamp", r)
+				}
+			default:
+				t.Fatalf("write %d holds %T, want TxnPart or Commit", i, rec)
+			}
+			last = rec
+		}
+	}
+	if _, ok := last.(walrecord.Commit); !ok {
+		t.Fatalf("last record is %T, want Commit", last)
+	}
+	if len(pages) != 300 || !slices.IsSorted(pages) || pages[0] != 1 || pages[299] != 300 {
+		t.Fatalf("parts hold %d pages, want 1..300 once each", len(pages))
+	}
+	if s.lsn() != wal.next {
+		t.Fatalf("commit lsn %s, want the end of the last write %s", s.lsn(), wal.next)
+	}
+
+	mustWrite(t, s, 1, filled(65536, 0xEE))
+	if err := s.sync(); err != nil || wal.count() == 0 {
+		t.Fatal(err)
+	}
+	if _, ok := decodeWrite(t, wal.writes[len(wal.writes)-1])[0].(walrecord.Transaction); !ok {
+		t.Fatal("small transaction after a big one is not a single Transaction record")
+	}
+}
+
+func TestStorageBigTransactionFailedChunkBreaks(t *testing.T) {
+	boom := errors.New("boom")
+	wal := newFakeWAL(0x100)
+	wal.fail[2] = boom
+	s := newTestStorage(t, wal)
+	for no := uint32(1); no <= 300; no++ {
+		mustWrite(t, s, no, filled(65536, byte(no)))
+	}
+	if err := s.sync(); !errors.Is(err, ErrBroken) || !errors.Is(err, boom) {
+		t.Fatalf("sync: %v, want ErrBroken wrapping boom", err)
+	}
+	if s.lsn() != 0x100 || wal.count() != 1 {
+		t.Fatalf("commit lsn %s after %d writes, want 0x100 after 1", s.lsn(), wal.count())
+	}
+	if _, err := s.fileSize(); !errors.Is(err, ErrBroken) {
+		t.Fatalf("size after failure: %v, want ErrBroken", err)
 	}
 }
 

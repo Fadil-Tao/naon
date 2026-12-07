@@ -118,6 +118,95 @@ func TestTransactionBatch(t *testing.T) {
 	}
 }
 
+func appendRecs(t *testing.T, recs ...walrecord.Record) []byte {
+	t.Helper()
+	var b []byte
+	for _, r := range recs {
+		var err error
+		if b, err = walrecord.Append(b, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+func part(page uint32, data string) walrecord.TxnPart {
+	return walrecord.TxnPart{Images: []walrecord.PageImage{{Page: page, Data: []byte(data)}}}
+}
+
+func drain(t *testing.T, d *SQLite) []Batch {
+	t.Helper()
+	var out []Batch
+	for {
+		b, ok, err := d.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			return out
+		}
+		out = append(out, b)
+	}
+}
+
+func TestTxnPartsWaitForCommit(t *testing.T) {
+	parts := appendRecs(t, part(1, "one"), part(2, "two"))
+	commit := appendRecs(t, walrecord.Commit{TxnID: 1, Timestamp: 7})
+	stream := append(append([]byte{}, parts...), commit...)
+
+	for _, step := range []int{1, 7, len(parts), len(stream)} {
+		d, _ := NewSQLite(64)
+		var got []Batch
+		for pos := 0; pos < len(stream); pos += step {
+			d.Feed(stream[pos:min(pos+step, len(stream))])
+			batches := drain(t, d)
+			if pos+step <= len(parts) && len(batches) != 0 {
+				t.Fatalf("step %d: batch %+v before the Commit arrived", step, batches[0])
+			}
+			got = append(got, batches...)
+		}
+		end := 64 + lsn.Lsn(len(stream))
+		if len(got) != 1 || !got[0].Commit || got[0].EndLsn != end || len(got[0].Puts) != 2 {
+			t.Fatalf("step %d: batches %+v, want one commit of 2 puts ending at %s", step, got, end)
+		}
+		for i, p := range got[0].Puts {
+			if p.Key != PageKey(uint32(i+1)) || p.Lsn != end {
+				t.Fatalf("step %d: put %d is %s at %s, want page %d at the commit %s", step, i, p.Key, p.Lsn, i+1, end)
+			}
+		}
+	}
+}
+
+func TestAbortDropsUnfinishedParts(t *testing.T) {
+	stream := appendRecs(t,
+		part(1, "orphan"), part(2, "orphan"),
+		walrecord.Abort{},
+		part(4, "big"), walrecord.Commit{TxnID: 1},
+	)
+	d, _ := NewSQLite(0)
+	d.Feed(stream)
+	got := drain(t, d)
+	if len(got) != 2 {
+		t.Fatalf("batches %+v, want abort then commit", got)
+	}
+	if got[0].Commit || len(got[0].Puts) != 0 || got[0].EndLsn == 0 {
+		t.Fatalf("abort batch %+v, want an empty batch that moves the LSN", got[0])
+	}
+	if len(got[1].Puts) != 1 || got[1].Puts[0].Key != PageKey(4) {
+		t.Fatalf("big transaction after abort: %+v, want only page 4", got[1].Puts)
+	}
+}
+
+func TestTransactionDropsUnfinishedParts(t *testing.T) {
+	stream := appendRecs(t, part(1, "orphan"), walrecord.Transaction{Images: []walrecord.PageImage{{Page: 3, Data: []byte("new")}}}, walrecord.Commit{TxnID: 1})
+	d, _ := NewSQLite(0)
+	d.Feed(stream)
+	got := drain(t, d)
+	if len(got) != 2 || len(got[0].Puts) != 1 || got[0].Puts[0].Key != PageKey(3) || len(got[1].Puts) != 0 {
+		t.Fatalf("batches %+v, want page 3 then an empty commit", got)
+	}
+}
+
 func TestCorruptionStopsTheDecoder(t *testing.T) {
 	stream, _ := walrecord.Append(nil, walrecord.Commit{TxnID: 1})
 	stream[len(stream)-9] ^= 1
