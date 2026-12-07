@@ -25,6 +25,7 @@ func imageCfg(n uint32) opts {
 	c := readCfg()
 	c.KeySpace = fixedKeySpace(n)
 	c.noBackground = true
+	c.ImageDeltaPercent = 0
 	return c
 }
 
@@ -91,6 +92,37 @@ func TestImageCreationThreshold(t *testing.T) {
 		t.Fatalf("images = %v", img)
 	}
 	checkAgainstModelWithGet(t, tl, all, 5)
+}
+
+func TestImageWaitsForDeltaBytes(t *testing.T) {
+	run := func(t *testing.T, keys uint32, steps []int) {
+		cfg := imageCfg(keys)
+		cfg.ImageDeltaPercent = 10
+		cfg.ImageMaxDeltas = 6
+		tl := newEnv(t).create(t, cfg)
+		r := rand.New(rand.NewSource(2))
+		seen := map[uint32]bool{}
+		var all []op
+		for i, want := range steps {
+			ops := genOps(r, seen, lastOrZero(all), 5, 4)
+			ingest(t, tl, ops)
+			all = append(all, ops...)
+			flush(t, tl)
+			if n := createImages(t, tl); n != want {
+				t.Fatalf("after flush %d: %d images, want %d", i+1, n, want)
+			}
+		}
+		checkAgainstModelWithGet(t, tl, all, 4)
+	}
+	// 4 keys: the image is ~32 KiB, so 3 small deltas are over 10% of it.
+	t.Run("deltas big next to the image", func(t *testing.T) {
+		run(t, 4, []int{0, 0, 1, 0, 0, 1})
+	})
+	// 4000 keys: the image is ~31 MiB and tiny deltas never reach 10%, so only
+	// ImageMaxDeltas forces the next image.
+	t.Run("deltas tiny next to the image", func(t *testing.T) {
+		run(t, 4000, []int{0, 0, 1, 0, 0, 0, 0, 0, 1})
+	})
 }
 
 func TestImageOnlyFromFlushedData(t *testing.T) {

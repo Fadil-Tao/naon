@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
+	"github.com/Fadil-Tao/naon/internal/pageserver/layer"
 	"github.com/Fadil-Tao/naon/internal/pageserver/layer/image"
 	"github.com/Fadil-Tao/naon/internal/pageserver/layermap"
 )
@@ -35,7 +38,8 @@ func (t *Timeline) CreateImageLayers(ctx context.Context) (int, error) {
 		start, _ := part.Start()
 		end, _ := part.End()
 		r := key.KeyRange{Start: start, End: end}
-		if !t.needsImage(r, at) {
+		imageBytes := part.TotalKeys().Uint64() * key.PageSize
+		if !t.needsImage(r, at, imageBytes) {
 			continue
 		}
 		if err := t.createImageLayer(part, r, at); err != nil {
@@ -50,7 +54,7 @@ func covers(outer, inner key.KeyRange) bool {
 	return outer.Start.Compare(inner.Start) <= 0 && inner.End.Compare(outer.End) <= 0
 }
 
-func (t *Timeline) needsImage(r key.KeyRange, at lsn.Lsn) bool {
+func (t *Timeline) needsImage(r key.KeyRange, at lsn.Lsn, imageBytes uint64) bool {
 	hist := t.layers.Snapshot().Historic()
 	var newest lsn.Lsn
 	hasImage := false
@@ -60,14 +64,30 @@ func (t *Timeline) needsImage(r key.KeyRange, at lsn.Lsn) bool {
 			newest, hasImage = d.ImageLsn(), true
 		}
 	}
-	deltas := 0
+	deltas, deltaBytes := 0, uint64(0)
 	for _, e := range hist {
 		d := e.Desc
 		if d.IsDelta && d.KeyRange.Overlaps(r) && d.LsnRange.Start <= at && (!hasImage || d.LsnRange.End-1 > newest) {
 			deltas++
+			deltaBytes += t.layerSize(d)
 		}
 	}
-	return deltas >= t.cfg.ImageCreationThreshold
+	switch {
+	case deltas < t.cfg.ImageCreationThreshold:
+		return false
+	case !hasImage, t.cfg.ImageMaxDeltas > 0 && deltas >= t.cfg.ImageMaxDeltas:
+		return true
+	default:
+		return deltaBytes*100 >= imageBytes*t.cfg.ImageDeltaPercent
+	}
+}
+
+func (t *Timeline) layerSize(d layer.Desc) uint64 {
+	fi, err := os.Stat(filepath.Join(t.dir, d.FileName()))
+	if err != nil {
+		return 0
+	}
+	return uint64(fi.Size())
 }
 
 func (t *Timeline) createImageLayer(ks key.KeySpace, r key.KeyRange, at lsn.Lsn) error {

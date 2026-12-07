@@ -22,7 +22,12 @@ type Config struct {
 	MaxOpenLayerBytes      uint64
 	FlushRetryDelay        time.Duration
 	ImageCreationThreshold int
-	ImageTargetSize        uint64
+	// Once a range has an image, a new one also needs the deltas above it to
+	// add up to ImageDeltaPercent of the image's size (0 counts deltas only),
+	// unless there are ImageMaxDeltas of them, which bounds the read path.
+	ImageDeltaPercent uint64
+	ImageMaxDeltas    int
+	ImageTargetSize   uint64
 	BackgroundPeriod       time.Duration
 	GCHorizon              uint64
 	GCPeriod               time.Duration
@@ -39,6 +44,8 @@ func DefaultConfig() Config {
 		MaxOpenLayerBytes:      512 << 20,
 		FlushRetryDelay:        time.Second,
 		ImageCreationThreshold: 3,
+		ImageDeltaPercent:      10,
+		ImageMaxDeltas:         20,
 		ImageTargetSize:        128 << 20,
 		BackgroundPeriod:       20 * time.Second,
 		GCHorizon:              64 << 20,
