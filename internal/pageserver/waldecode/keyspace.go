@@ -30,5 +30,12 @@ func SQLiteKeySpace(ctx context.Context, t *timeline.Timeline, at lsn.Lsn) (key.
 	if n == 0 || n == ^uint32(0) {
 		return key.KeySpace{}, nil
 	}
-	return key.FromRanges(key.KeyRange{Start: PageKey(1), End: PageKey(n + 1)}), nil
+	end, err := CommitTimeKey.Next()
+	if err != nil {
+		return key.KeySpace{}, err
+	}
+	return key.FromRanges(
+		key.KeyRange{Start: PageKey(1), End: PageKey(n + 1)},
+		key.KeyRange{Start: CommitTimeKey, End: end},
+	), nil
 }

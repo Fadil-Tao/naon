@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -303,5 +304,44 @@ func TestGCHorizonAndStop(t *testing.T) {
 	tl.Stop()
 	if _, err := tl.GC(ctx5(t), 0); !errors.Is(err, ErrStopped) {
 		t.Fatalf("GC on a stopped timeline: %v, want ErrStopped", err)
+	}
+}
+
+func TestGCRetentionCapsCutoff(t *testing.T) {
+	cfg := testCfg()
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	cfg.now = func() time.Time { return now }
+	cfg.GCRetention = time.Hour
+	var asked time.Time
+	keep, ok := lsn.Lsn(0), false
+	cfg.RetentionLsn = func(_ context.Context, _ *Timeline, ts time.Time) (lsn.Lsn, bool, error) {
+		asked = ts
+		return keep, ok, nil
+	}
+	tl := newEnv(t).create(t, cfg)
+	ingest(t, tl, genOps(rand.New(rand.NewSource(1)), map[uint32]bool{}, 0, 40, 4))
+	flush(t, tl)
+
+	if res, err := tl.GC(ctx5(t), 0); err != nil || res.Cutoff != 0 {
+		t.Fatalf("no commit older than the retention: cutoff %s, %v; want 0", res.Cutoff, err)
+	}
+	if !asked.Equal(now.Add(-time.Hour)) {
+		t.Fatalf("asked for %s, want now - retention", asked)
+	}
+	keep, ok = 16, true
+	if res, err := tl.GC(ctx5(t), 0); err != nil || res.Cutoff != 16 {
+		t.Fatalf("retention at 16: cutoff %s, %v", res.Cutoff, err)
+	}
+	keep = tl.LastRecordLsn() + 100
+	if res, err := tl.GC(ctx5(t), 0); err != nil || res.Cutoff != tl.LastRecordLsn() {
+		t.Fatalf("retention past the horizon: cutoff %s, %v; want the horizon %s", res.Cutoff, err, tl.LastRecordLsn())
+	}
+	cfg.GCRetention = 0
+	off := newEnv(t).create(t, cfg)
+	ingest(t, off, genOps(rand.New(rand.NewSource(1)), map[uint32]bool{}, 0, 40, 4))
+	flush(t, off)
+	keep, ok = 0, false
+	if res, err := off.GC(ctx5(t), 0); err != nil || res.Cutoff != off.LastRecordLsn() {
+		t.Fatalf("retention off: cutoff %s, %v", res.Cutoff, err)
 	}
 }

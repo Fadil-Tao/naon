@@ -13,6 +13,7 @@ import (
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
+	"github.com/Fadil-Tao/naon/internal/pageserver/layer/inmemory"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
 	"github.com/Fadil-Tao/naon/internal/pageserver/value"
 	"github.com/Fadil-Tao/naon/internal/pageserver/walredo"
@@ -70,9 +71,10 @@ func TestBatches(t *testing.T) {
 	}
 
 	commit, ok, err := d.Next()
-	if err != nil || !ok || !commit.Commit || len(commit.Puts) != 0 || commit.EndLsn <= patch.EndLsn {
+	if err != nil || !ok || !commit.Commit || len(commit.Puts) != 1 || commit.EndLsn <= patch.EndLsn {
 		t.Fatalf("commit batch: %+v %v %v", commit, ok, err)
 	}
+	checkCommitTime(t, commit.Puts[0], 1, commit.EndLsn)
 	if d.Lsn() != commit.EndLsn || commit.EndLsn != 64+lsn.Lsn(len(stream)) {
 		t.Fatalf("decoder at %s, commit ends at %s", d.Lsn(), commit.EndLsn)
 	}
@@ -166,14 +168,35 @@ func TestTxnPartsWaitForCommit(t *testing.T) {
 			got = append(got, batches...)
 		}
 		end := 64 + lsn.Lsn(len(stream))
-		if len(got) != 1 || !got[0].Commit || got[0].EndLsn != end || len(got[0].Puts) != 2 {
-			t.Fatalf("step %d: batches %+v, want one commit of 2 puts ending at %s", step, got, end)
+		if len(got) != 1 || !got[0].Commit || got[0].EndLsn != end || len(got[0].Puts) != 3 {
+			t.Fatalf("step %d: batches %+v, want one commit of 2 pages and the commit time ending at %s", step, got, end)
 		}
-		for i, p := range got[0].Puts {
+		checkCommitTime(t, got[0].Puts[2], 7, end)
+		for i, p := range got[0].Puts[:2] {
 			if p.Key != PageKey(uint32(i+1)) || p.Lsn != end {
 				t.Fatalf("step %d: put %d is %s at %s, want page %d at the commit %s", step, i, p.Key, p.Lsn, i+1, end)
 			}
 		}
+	}
+}
+
+func checkCommitTime(t *testing.T, p inmemory.Put, ts int64, at lsn.Lsn) {
+	t.Helper()
+	v := p.Value.ImageBytes()
+	if p.Key != CommitTimeKey || p.Lsn != at || len(v) != 16 ||
+		int64(binary.BigEndian.Uint64(v)) != ts || lsn.Lsn(binary.BigEndian.Uint64(v[8:])) != at {
+		t.Fatalf("commit time put %+v, want time %d and LSN %s at %s", p, ts, at, at)
+	}
+	if _, ok := PageOf(p.Key); ok {
+		t.Fatal("CommitTimeKey maps to a SQLite page")
+	}
+}
+
+func TestCommitWithoutTimeWritesNoKey(t *testing.T) {
+	d, _ := NewSQLite(0)
+	d.Feed(appendRecs(t, part(1, "x"), walrecord.Commit{TxnID: 1}))
+	if got := drain(t, d); len(got) != 1 || len(got[0].Puts) != 1 || got[0].Puts[0].Key != PageKey(1) {
+		t.Fatalf("batches %+v, want only page 1", got)
 	}
 }
 

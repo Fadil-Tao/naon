@@ -4,6 +4,7 @@ listen_http_addr = "0.0.0.0:9898"
 checkpoint_distance = 1048576
 checkpoint_timeout  = "30s"
 gc_horizon          = 1048576
+gc_retention        = "10m"
 safekeepers = [
   { addr = "safekeeper-0.safekeeper:5454", http = "http://safekeeper-0.safekeeper:7676" },
   { addr = "safekeeper-1.safekeeper:5454", http = "http://safekeeper-1.safekeeper:7676" },

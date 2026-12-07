@@ -37,7 +37,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dependencies := timeline.Dependencies{Redo: walredo.Patch{}, KeySpace: waldecode.SQLiteKeySpace}
+	dependencies := timeline.Dependencies{Redo: walredo.Patch{}, KeySpace: waldecode.SQLiteKeySpace, RetentionLsn: waldecode.RetentionLsn}
 	if rs := cfg.RemoteStorage; rs != nil {
 		s3, err := remote.NewS3(remote.S3Config{
 			Endpoint: rs.Endpoint,
@@ -66,7 +66,7 @@ func main() {
 	}
 	tcfg := timeline.DefaultConfig()
 	tcfg.CheckpointDistance, tcfg.CheckpointTimeout = cfg.CheckpointDistance, cfg.CheckpointTimeout
-	tcfg.GCHorizon, tcfg.GCPeriod = cfg.GCHorizon, cfg.GCPeriod
+	tcfg.GCHorizon, tcfg.GCPeriod, tcfg.GCRetention = cfg.GCHorizon, cfg.GCPeriod, cfg.GCRetention
 	manager, err := tenantmanager.Open(ctx, *workdir, tenantmanager.Config{
 		Timeline:     tcfg,
 		Dependencies: dependencies,

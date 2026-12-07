@@ -12,27 +12,40 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 var ErrTxExpired = errors.New("hrana: transaction expired and was rolled back")
 
 type Client struct {
-	url   string
-	at    string
-	token string
-	http  *http.Client
-	baton *string
-	inTx  bool
-	lsn   string
+	url        string
+	at         string
+	atTime     string
+	token      string
+	http       *http.Client
+	baton      *string
+	inTx       bool
+	lsn        string
+	commitTime string
 }
 
+// NewClient opens a client for rawURL. at, when set, makes it read-only at a
+// past point: an LSN like 0/4220, or an RFC 3339 time, which the first
+// request resolves to a commit; later requests stay at that commit's LSN.
 func NewClient(rawURL, at, token string) (*Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("hrana: want an http(s) URL like http://demo.localhost:8080, got %q", rawURL)
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/v2/pipeline"
-	return &Client{url: u.String(), at: at, token: token, http: &http.Client{Timeout: 2 * time.Minute, Transport: transport()}}, nil
+	c := &Client{url: u.String(), token: token, http: &http.Client{Timeout: 2 * time.Minute, Transport: transport()}}
+	if _, err := lsn.Parse(at); err == nil || at == "" {
+		c.at = at
+	} else {
+		c.atTime = at
+	}
+	return c, nil
 }
 
 func transport() *http.Transport {
@@ -48,6 +61,9 @@ func transport() *http.Transport {
 }
 
 func (c *Client) Lsn() string { return c.lsn }
+
+// CommitTime is the time of the commit a time-based client resolved to.
+func (c *Client) CommitTime() string { return c.commitTime }
 
 func (c *Client) InTx() bool { return c.inTx }
 
@@ -122,6 +138,8 @@ func (c *Client) send(ctx context.Context, reqs []StreamRequest) ([]clientResult
 	req.Header.Set("Content-Type", "application/json")
 	if c.at != "" {
 		req.Header.Set(AtLsnHeader, c.at)
+	} else if c.atTime != "" {
+		req.Header.Set(AtTimeHeader, c.atTime)
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -155,6 +173,9 @@ func (c *Client) send(ctx context.Context, reqs []StreamRequest) ([]clientResult
 	c.baton = out.Baton
 	if l := resp.Header.Get(LsnHeader); l != "" {
 		c.lsn = l
+	}
+	if ct := resp.Header.Get(CommitTimeHeader); ct != "" && c.atTime != "" {
+		c.commitTime, c.at, c.atTime = ct, c.lsn, ""
 	}
 	return out.Results, nil
 }

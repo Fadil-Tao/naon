@@ -1,6 +1,7 @@
 package waldecode
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/Fadil-Tao/naon/internal/lsn"
@@ -23,6 +24,17 @@ type Decoder interface {
 }
 
 func PageKey(page uint32) key.Key { return key.Key{Field6: page} }
+
+// CommitTimeKey holds, at every LSN, the time and LSN of the last commit at
+// or before it. Field5 keeps it out of the page range.
+var CommitTimeKey = key.Key{Field5: 1}
+
+func commitTimePut(ts int64, at lsn.Lsn) inmemory.Put {
+	v := make([]byte, 16)
+	binary.BigEndian.PutUint64(v, uint64(ts))
+	binary.BigEndian.PutUint64(v[8:], uint64(at))
+	return inmemory.Put{Key: CommitTimeKey, Lsn: at, Value: value.Image(v)}
+}
 
 func PageOf(k key.Key) (uint32, bool) {
 	if k.Field1 != 0 || k.Field2 != 0 || k.Field3 != 0 || k.Field4 != 0 || k.Field5 != 0 {
@@ -69,6 +81,9 @@ func (s *SQLite) Next() (Batch, bool, error) {
 			b := Batch{EndLsn: rec.End, Commit: true}
 			for _, p := range s.pending {
 				b.Puts = appendTxn(b.Puts, walrecord.Transaction(p), rec.End)
+			}
+			if r.Timestamp != 0 {
+				b.Puts = append(b.Puts, commitTimePut(r.Timestamp, rec.End))
 			}
 			s.pending = nil
 			return b, true, nil

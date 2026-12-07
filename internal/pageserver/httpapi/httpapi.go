@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/httputils"
 	"github.com/Fadil-Tao/naon/internal/ids"
@@ -13,6 +15,7 @@ import (
 	"github.com/Fadil-Tao/naon/internal/pageserver/tenant"
 	"github.com/Fadil-Tao/naon/internal/pageserver/tenantmanager"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
+	"github.com/Fadil-Tao/naon/internal/pageserver/waldecode"
 )
 
 type TenantInfo struct {
@@ -34,6 +37,17 @@ type TimelineInfo struct {
 	LastRecordLsn       string `json:"last_record_lsn"`
 	DiskConsistentLsn   string `json:"disk_consistent_lsn"`
 	RemoteConsistentLsn string `json:"remote_consistent_lsn"`
+	OldestCommitTime    string `json:"oldest_commit_time,omitempty"`
+	LastCommitTime      string `json:"last_commit_time,omitempty"`
+}
+
+// LsnByTimestampResponse is the last commit at or before the asked time.
+// Found is false when no kept commit is that old; Msg then says why.
+type LsnByTimestampResponse struct {
+	Found      bool   `json:"found"`
+	Lsn        string `json:"lsn,omitempty"`
+	CommitTime string `json:"commit_time,omitempty"`
+	Msg        string `json:"msg,omitempty"`
 }
 
 type GCRequest struct {
@@ -96,7 +110,7 @@ func Handler(manager *tenantmanager.Manager) http.Handler {
 			fail(w, err)
 			return
 		}
-		httputils.Reply(w, http.StatusCreated, info(tid, tl))
+		httputils.Reply(w, http.StatusCreated, info(r.Context(), tid, tl))
 	})
 	mux.HandleFunc("DELETE /v1/tenant/{tenant}/timeline/{timeline}", func(w http.ResponseWriter, r *http.Request) {
 		tid, err := tenantID(r)
@@ -172,7 +186,39 @@ func Handler(manager *tenantmanager.Manager) http.Handler {
 			fail(w, fmt.Errorf("%w: %s", tenant.ErrNotFound, id))
 			return
 		}
-		httputils.Reply(w, http.StatusOK, info(tid, tl))
+		httputils.Reply(w, http.StatusOK, info(r.Context(), tid, tl))
+	})
+	mux.HandleFunc("GET /v1/tenant/{tenant}/timeline/{timeline}/lsn_by_timestamp", func(w http.ResponseWriter, r *http.Request) {
+		tl, err := lookup(r, manager)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ts, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("timestamp"))
+		if err != nil {
+			fail(w, bad(fmt.Errorf("timestamp: %w", err)))
+			return
+		}
+		if v := r.URL.Query().Get("wait_lsn"); v != "" {
+			at, err := lsn.Parse(v)
+			if err != nil {
+				fail(w, bad(fmt.Errorf("wait_lsn: %w", err)))
+				return
+			}
+			if err := tl.WaitLsn(r.Context(), at); err != nil {
+				fail(w, err)
+				return
+			}
+		}
+		p, err := waldecode.LsnByTime(r.Context(), tl, ts)
+		switch {
+		case errors.Is(err, waldecode.ErrNoHistory):
+			httputils.Reply(w, http.StatusOK, LsnByTimestampResponse{Msg: err.Error()})
+		case err != nil:
+			fail(w, err)
+		default:
+			httputils.Reply(w, http.StatusOK, LsnByTimestampResponse{Found: true, Lsn: p.Lsn.String(), CommitTime: p.Time.UTC().Format(time.RFC3339Nano)})
+		}
 	})
 	return mux
 }
@@ -206,7 +252,27 @@ func create(r *http.Request, manager *tenantmanager.Manager, tid ids.TenantID, r
 	return manager.Branch(r.Context(), tid, id, parent, at)
 }
 
-func info(tid ids.TenantID, tl *timeline.Timeline) TimelineInfo {
+func lookup(r *http.Request, manager *tenantmanager.Manager) (*timeline.Timeline, error) {
+	tid, err := tenantID(r)
+	if err != nil {
+		return nil, err
+	}
+	id, err := ids.ParseTimelineID(r.PathValue("timeline"))
+	if err != nil {
+		return nil, bad(err)
+	}
+	t, err := manager.Tenant(tid)
+	if err != nil {
+		return nil, err
+	}
+	tl, ok := t.Timeline(id)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", tenant.ErrNotFound, id)
+	}
+	return tl, nil
+}
+
+func info(ctx context.Context, tid ids.TenantID, tl *timeline.Timeline) TimelineInfo {
 	ti := TimelineInfo{
 		TenantID:            tid.String(),
 		TimelineID:          tl.ID().String(),
@@ -217,6 +283,12 @@ func info(tid ids.TenantID, tl *timeline.Timeline) TimelineInfo {
 	if a := tl.Ancestor(); a != nil {
 		ti.AncestorTimelineID = a.ID().String()
 		ti.AncestorLsn = tl.AncestorLsn().String()
+	}
+	if p, ok, err := waldecode.Oldest(ctx, tl); err == nil && ok {
+		ti.OldestCommitTime = p.Time.UTC().Format(time.RFC3339Nano)
+	}
+	if p, ok, err := waldecode.Latest(ctx, tl); err == nil && ok {
+		ti.LastCommitTime = p.Time.UTC().Format(time.RFC3339Nano)
 	}
 	return ti
 }

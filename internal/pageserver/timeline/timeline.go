@@ -30,11 +30,15 @@ type Config struct {
 	ImageTargetSize   uint64
 	BackgroundPeriod       time.Duration
 	GCHorizon              uint64
+	// GCRetention keeps every commit younger than this readable, whatever
+	// GCHorizon allows. 0 keeps history by GCHorizon only.
+	GCRetention            time.Duration
 	GCPeriod               time.Duration
 	GCGracePeriod          time.Duration
 
 	failpoint    func(name string) error
 	noBackground bool
+	now          func() time.Time
 }
 
 func DefaultConfig() Config {
@@ -58,6 +62,10 @@ type Dependencies struct {
 	Redo     Redo
 	KeySpace KeySpaceFunc
 	Remote   remote.Storage
+	// RetentionLsn returns the LSN of the last commit at or before ts: GC may
+	// cut up to it and keep every commit from then on readable. ok is false
+	// when no kept commit is that old, so GC must keep everything.
+	RetentionLsn func(ctx context.Context, t *Timeline, ts time.Time) (l lsn.Lsn, ok bool, err error)
 }
 
 type Timeline struct {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
@@ -337,5 +338,67 @@ func TestDrop(t *testing.T) {
 	}
 	if _, err := naon(t, host, "", "db", "drop", "shop", "-yes"); err == nil || !strings.Contains(err.Error(), "unknown database") {
 		t.Fatalf("drop again: %v", err)
+	}
+}
+
+func TestParseAt(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	local := func(s string) string {
+		tm, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.Local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm.UTC().Format(time.RFC3339Nano)
+	}
+	for in, want := range map[string]string{
+		"":                          "",
+		"0/4220":                    "0/4220",
+		"15m ago":                   "2026-12-07T11:45:00Z",
+		" 2h30m ago ":               "2026-12-07T09:30:00Z",
+		"2026-12-07T10:30:00+07:00": "2026-12-07T03:30:00Z",
+		"2026-12-07T10:30:00.5Z":    "2026-12-07T10:30:00.5Z",
+		"2026-12-07 10:30":          local("2026-12-07 10:30:00"),
+		"2026-12-07 10:30:05":       local("2026-12-07 10:30:05"),
+	} {
+		if got, err := parseAt(in, now); err != nil || got != want {
+			t.Errorf("parseAt(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"yesterday", "15 ago", "-5m ago", "2026-13-40 10:30", "0/xyz"} {
+		if _, err := parseAt(in, now); !errors.Is(err, errUsage) {
+			t.Errorf("parseAt(%q): %v, want usage error", in, err)
+		}
+	}
+}
+
+func TestAtTime(t *testing.T) {
+	host := server(t)
+	if _, err := naon(t, host, "", "db", "create", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := naon(t, host, "CREATE TABLE t(x);\nINSERT INTO t VALUES (1);\n", "db", "shell", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	good := time.Now().UTC().Format(time.RFC3339Nano)
+	time.Sleep(20 * time.Millisecond)
+	if _, err := naon(t, host, "INSERT INTO t VALUES (2);\n", "db", "shell", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := naon(t, host, "SELECT count(*) AS n FROM t;\n", "db", "shell", "shop", "-at", good); err != nil || out != "n\n1\n" {
+		t.Fatalf("shell -at %s = %q, %v", good, out, err)
+	}
+	if out, err := naon(t, host, "SELECT count(*) AS n FROM t;\n", "db", "shell", "shop", "-at", "1h ago"); err == nil || !strings.Contains(err.Error(), "no history") {
+		t.Fatalf("shell -at 1h ago = %q, %v; want no history", out, err)
+	}
+	out, err := naon(t, host, "", "db", "branch", "shop", "past", "-at", good)
+	if err != nil || !strings.Contains(out, "(last commit at or before ") {
+		t.Fatalf("branch -at time = %q, %v", out, err)
+	}
+	if out, err := naon(t, host, "SELECT count(*) AS n FROM t;\n", "db", "shell", "shop", "-branch", "past"); err != nil || out != "n\n1\n" {
+		t.Fatalf("past branch = %q, %v", out, err)
+	}
+	out, err = naon(t, host, "", "db", "show", "shop")
+	if err != nil || !strings.Contains(out, "HISTORY FROM") || !strings.Contains(out, time.Now().Format("2006-01-02")) {
+		t.Fatalf("show = %q, %v", out, err)
 	}
 }

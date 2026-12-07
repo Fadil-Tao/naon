@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/compute/proposer"
 	"github.com/Fadil-Tao/naon/internal/controlplane"
@@ -55,6 +56,8 @@ type BranchStatus struct {
 	CommitLsn           string `json:"commit_lsn,omitempty"`
 	SafekeepersUp       int    `json:"safekeepers_up"`
 	Safekeepers         int    `json:"safekeepers"`
+	OldestCommitTime    string `json:"oldest_commit_time,omitempty"`
+	LastCommitTime      string `json:"last_commit_time,omitempty"`
 	Error               string `json:"error,omitempty"`
 }
 
@@ -128,6 +131,7 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 				Name: st.Name, Parent: st.Parent, Timeline: st.Timeline, BranchLsn: st.BranchLsn, Deleting: st.Deleting,
 				LastRecordLsn: st.LastRecordLsn, DiskConsistentLsn: st.DiskConsistentLsn, RemoteConsistentLsn: st.RemoteConsistentLsn,
 				CommitLsn: st.CommitLsn, SafekeepersUp: st.SafekeepersUp, Safekeepers: len(cp.Config().Safekeepers),
+				OldestCommitTime: st.OldestCommitTime, LastCommitTime: st.LastCommitTime,
 			}
 			if st.Err != nil {
 				bs.Error = st.Err.Error()
@@ -145,13 +149,10 @@ func Handler(cp *controlplane.ControlPlane, computes *controlplane.Computes) htt
 		if req.From == "" {
 			req.From = controlplane.DefaultBranch
 		}
-		var at lsn.Lsn
-		if req.At != "" {
-			var err error
-			if at, err = lsn.Parse(req.At); err != nil {
-				fail(w, fmt.Errorf("%w: at: %w", errBadRequest, err))
-				return
-			}
+		at, err := branchPoint(r, cp, r.PathValue("db"), req)
+		if err != nil {
+			fail(w, err)
+			return
 		}
 		b, err := cp.Branch(r.Context(), r.PathValue("db"), req.Name, req.From, at)
 		if err != nil {
@@ -197,6 +198,23 @@ func admin(cp *controlplane.ControlPlane, next http.Handler) http.Handler {
 	})
 }
 
+// branchPoint reads req.At as an LSN, or as an RFC 3339 time resolved to the
+// parent's last commit at or before it. Empty means the parent's latest.
+func branchPoint(r *http.Request, cp *controlplane.ControlPlane, db string, req CreateBranchRequest) (lsn.Lsn, error) {
+	if req.At == "" {
+		return 0, nil
+	}
+	if at, err := lsn.Parse(req.At); err == nil {
+		return at, nil
+	}
+	ts, err := time.Parse(time.RFC3339Nano, req.At)
+	if err != nil {
+		return 0, fmt.Errorf("%w: at: want an LSN like 0/4220 or an RFC 3339 time, got %q", errBadRequest, req.At)
+	}
+	at, _, err := cp.LsnAt(r.Context(), db, req.From, ts)
+	return at, err
+}
+
 func databaseInfo(name string, d controlplane.Database) DatabaseInfo {
 	info := DatabaseInfo{Name: name, Tenant: d.Tenant, Deleting: d.Deleting, Branches: []BranchInfo{}}
 	for _, b := range slices.Sorted(maps.Keys(d.Branches)) {
@@ -220,7 +238,7 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, controlplane.ErrClosed), errors.Is(err, proposer.ErrNoQuorum):
 		code = http.StatusServiceUnavailable
-	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
+	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch), errors.Is(err, controlplane.ErrNoHistory):
 		code = http.StatusNotFound
 	case errors.Is(err, controlplane.ErrExists), errors.Is(err, controlplane.ErrHasChildren), errors.Is(err, controlplane.ErrDropping):
 		code = http.StatusConflict

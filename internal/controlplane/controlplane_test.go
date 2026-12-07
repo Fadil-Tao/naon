@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Fadil-Tao/naon/internal/compute/proposer"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
 	"github.com/Fadil-Tao/naon/internal/ids"
-	"github.com/Fadil-Tao/naon/internal/compute/proposer"
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/safekeeper/client"
 	skhttp "github.com/Fadil-Tao/naon/internal/safekeeper/httpapi"
@@ -725,5 +725,66 @@ func TestNewWriterDropsUnfinishedTransaction(t *testing.T) {
 	var check string
 	if err := r.DB.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
 		t.Fatalf("integrity_check = %q, %v", check, err)
+	}
+}
+
+func TestBranchByTime(t *testing.T) {
+	cp := newCluster(t).controlPlane(t)
+	ctx := context.Background()
+	before := time.Now()
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	w := writer(t, cp, "shop", "main")
+	exec(t, w, "CREATE TABLE t(x)")
+	created := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	exec(t, w, "INSERT INTO t VALUES (1), (2), (3)")
+	good := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	exec(t, w, "DELETE FROM t", "INSERT INTO t VALUES (9)")
+
+	at, when, err := cp.LsnAt(ctx, "shop", "main", good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if when.After(good) || at >= w.Lsn() {
+		t.Fatalf("LsnAt(%s) = %s at %s; want a commit at or before it, before %s", good.Format(time.StampMicro), at, when.Format(time.StampMicro), w.Lsn())
+	}
+	if got := ints(t, reader(t, cp, "shop", "main", at), "SELECT x FROM t ORDER BY x"); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf("rows at %s = %v, want [1 2 3]", at, got)
+	}
+	if _, err := cp.Branch(ctx, "shop", "recovery", "main", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := ints(t, writer(t, cp, "shop", "recovery"), "SELECT x FROM t ORDER BY x"); !slices.Equal(got, []int{1, 2, 3}) {
+		t.Fatalf("recovery branch rows = %v, want [1 2 3]", got)
+	}
+	// A branch's history starts at its branch point: older times belong to
+	// the parent, which only keeps that one point for the branch.
+	if _, _, err := cp.LsnAt(ctx, "shop", "recovery", created); !errors.Is(err, ErrNoHistory) {
+		t.Fatalf("LsnAt(recovery, before its branch point) = %v, want ErrNoHistory", err)
+	}
+	if p, _, err := cp.LsnAt(ctx, "shop", "recovery", good); err != nil || p != at {
+		t.Fatalf("LsnAt(recovery, its branch point) = %s, %v; want %s", p, err, at)
+	}
+	if latest, _, err := cp.LsnAt(ctx, "shop", "main", time.Now().Add(time.Hour)); err != nil || latest != w.Lsn() {
+		t.Fatalf("LsnAt(future) = %s, %v; want the latest commit %s", latest, err, w.Lsn())
+	}
+	if _, _, err := cp.LsnAt(ctx, "shop", "main", before.Add(-time.Minute)); !errors.Is(err, ErrNoHistory) {
+		t.Fatalf("LsnAt(before the database) = %v, want ErrNoHistory", err)
+	}
+	if _, _, err := cp.LsnAt(ctx, "shop", "nope", good); !errors.Is(err, ErrNoBranch) {
+		t.Fatalf("LsnAt(unknown branch) = %v, want ErrNoBranch", err)
+	}
+
+	sts, err := cp.Status(ctx, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range sts {
+		if st.Name == "main" && (st.OldestCommitTime == "" || st.LastCommitTime == "" || st.LastCommitTime < st.OldestCommitTime) {
+			t.Fatalf("main status times: oldest %q last %q", st.OldestCommitTime, st.LastCommitTime)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
@@ -268,5 +269,35 @@ func TestDropNeedsAdmin(t *testing.T) {
 	}
 	if f.cp.CanQuery("shop", info.Token) {
 		t.Fatal("token of a dropped database still works")
+	}
+}
+
+func TestBranchAtTime(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.create(t, "shop")
+	f.exec(t, "shop", "main", "CREATE TABLE t(x)")
+	f.exec(t, "shop", "main", "INSERT INTO t VALUES (1)")
+	good := time.Now().UTC().Format(time.RFC3339Nano)
+	time.Sleep(20 * time.Millisecond)
+	f.exec(t, "shop", "main", "INSERT INTO t VALUES (2)")
+
+	b, err := f.client.CreateBranch(ctx, "shop", CreateBranchRequest{Name: "past", At: good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.ints(t, "shop", "past", "SELECT x FROM t"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("branch at %s (%s) rows = %v, want [1]", good, b.Lsn, got)
+	}
+	var e *Error
+	if _, err := f.client.CreateBranch(ctx, "shop", CreateBranchRequest{Name: "x", At: "yesterday"}); !errors.As(err, &e) || e.Status != 400 {
+		t.Fatalf("at junk: %v, want 400", err)
+	}
+	if _, err := f.client.CreateBranch(ctx, "shop", CreateBranchRequest{Name: "x", At: "2000-01-01T00:00:00Z"}); !errors.As(err, &e) || e.Status != 404 {
+		t.Fatalf("at before any history: %v, want 404", err)
+	}
+	sts, err := f.client.Status(ctx, "shop")
+	if err != nil || sts[0].OldestCommitTime == "" || sts[0].LastCommitTime == "" {
+		t.Fatalf("status = %+v, %v; want commit times", sts, err)
 	}
 }

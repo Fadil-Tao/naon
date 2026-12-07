@@ -29,7 +29,7 @@ const (
 const usage = `usage: naon [-host url] [-token t] <command>
 
   db create <name>
-  db branch <name> <branch> [-from main] [-at lsn]
+  db branch <name> <branch> [-from main] [-at when]
   db branch <name> <branch> -delete
   db list
   db show <name>
@@ -37,11 +37,13 @@ const usage = `usage: naon [-host url] [-token t] <command>
   db gc <name> [-branch main] [-horizon bytes]
   db token <name>
   db drop <name> [-yes]
-  db shell <name> [-branch main] [-at lsn]
-  shell <url> [-at lsn]
+  db shell <name> [-branch main] [-at when]
+  shell <url> [-at when]
   login [url]       check the admin token and save it with the url
   logout
 
+-at takes an LSN (0/4220), a time ("2026-12-07 10:30", RFC 3339) or "15m ago";
+a time means the last commit at or before it.
 -token (or NAON_TOKEN) is the admin token, or a database token for shell.
 Without either, the token saved by login is used for its own host only.
 -host defaults to NAON_HOST, then the host saved by login, then
@@ -185,7 +187,7 @@ func cmdBranch(ctx context.Context, client *httpapi.Client, args []string, out i
 	fs := flag.NewFlagSet("branch", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	from := fs.String("from", defaultBranch, "parent branch")
-	at := fs.String("at", "", "branch point LSN, default: parent's latest")
+	at := fs.String("at", "", "branch point: LSN, time or \"15m ago\"; default: parent's latest")
 	del := fs.Bool("delete", false, "delete the branch instead of creating it")
 	pos, err := positional(fs, args, 2)
 	if err != nil {
@@ -200,16 +202,21 @@ func cmdBranch(ctx context.Context, client *httpapi.Client, args []string, out i
 		fmt.Fprintf(out, "deleted branch %s of %s\n", pos[1], pos[0])
 		return nil
 	}
-	if err := checkLsn(*at); err != nil {
+	point, err := parseAt(*at, time.Now())
+	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	b, err := client.CreateBranch(ctx, pos[0], httpapi.CreateBranchRequest{Name: pos[1], From: *from, At: *at})
+	b, err := client.CreateBranch(ctx, pos[0], httpapi.CreateBranchRequest{Name: pos[1], From: *from, At: point})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "created branch %s from %s at %s\n", b.Name, b.Parent, b.Lsn)
+	fmt.Fprintf(out, "created branch %s from %s at %s", b.Name, b.Parent, b.Lsn)
+	if point != "" && !strings.Contains(point, "/") {
+		fmt.Fprintf(out, " (last commit at or before %s)", localTime(point))
+	}
+	fmt.Fprintln(out)
 	return nil
 }
 
@@ -284,15 +291,15 @@ func cmdShow(ctx context.Context, client *httpapi.Client, args []string, out io.
 		return err
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "BRANCH\tPARENT\tFROM\tLAST RECORD\tON DISK\tIN S3\tCOMMITTED\tSAFEKEEPERS")
+	fmt.Fprintln(tw, "BRANCH\tPARENT\tFROM\tLAST RECORD\tON DISK\tIN S3\tCOMMITTED\tSAFEKEEPERS\tHISTORY FROM\tLAST COMMIT")
 	for _, st := range sts {
 		name := st.Name
 		if st.Deleting {
 			name += " (deleting)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", name, dash(st.Parent), st.BranchLsn,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\t%s\t%s\n", name, dash(st.Parent), st.BranchLsn,
 			dash(st.LastRecordLsn), dash(st.DiskConsistentLsn), dash(st.RemoteConsistentLsn), dash(st.CommitLsn),
-			st.SafekeepersUp, st.Safekeepers)
+			st.SafekeepersUp, st.Safekeepers, dash(shortTime(st.OldestCommitTime)), dash(shortTime(st.LastCommitTime)))
 	}
 	return tw.Flush()
 }
@@ -334,7 +341,7 @@ func cmdShell(ctx context.Context, host, token string, args []string, in io.Read
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	branch := fs.String("branch", defaultBranch, "branch")
-	at := fs.String("at", "", "read-only at this LSN")
+	at := fs.String("at", "", "read-only at an LSN, time or \"15m ago\"")
 	pos, err := positional(fs, args, 1)
 	if err != nil {
 		return err
@@ -349,7 +356,7 @@ func cmdShell(ctx context.Context, host, token string, args []string, in io.Read
 func cmdShellURL(ctx context.Context, token string, saved savedLogin, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	at := fs.String("at", "", "read-only at this LSN")
+	at := fs.String("at", "", "read-only at an LSN, time or \"15m ago\"")
 	pos, err := positional(fs, args, 1)
 	if err != nil {
 		return err
@@ -358,7 +365,8 @@ func cmdShellURL(ctx context.Context, token string, saved savedLogin, args []str
 }
 
 func startShell(ctx context.Context, u, at, token string, in io.Reader, out io.Writer) error {
-	if err := checkLsn(at); err != nil {
+	at, err := parseAt(at, time.Now())
+	if err != nil {
 		return err
 	}
 	s, err := openSession(ctx, u, at, token)
@@ -372,7 +380,11 @@ func startShell(ctx context.Context, u, at, token string, in io.Reader, out io.W
 		if at != "" {
 			mode = "read-only"
 		}
-		fmt.Fprintf(out, "%s %s at %s, end statements with ; (.help for commands)\n", u, mode, s.Lsn())
+		point := s.Lsn()
+		if ct := s.CommitTime(); ct != "" {
+			point += " (commit at " + localTime(ct) + ")"
+		}
+		fmt.Fprintf(out, "%s %s at %s, end statements with ; (.help for commands)\n", u, mode, point)
 	}
 	return shell(ctx, in, out, s, interactive)
 }
@@ -395,14 +407,54 @@ func positional(fs *flag.FlagSet, args []string, n int) ([]string, error) {
 	return pos, nil
 }
 
-func checkLsn(s string) error {
+// parseAt turns -at into what the server takes: an LSN as is, or a time as
+// RFC 3339 in UTC. It accepts 0/4220, 2026-12-07T10:30:00+07:00,
+// "2026-12-07 10:30" and "2026-12-07 10:30:05" in local time, and "15m ago".
+func parseAt(s string, now time.Time) (string, error) {
+	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil
+		return "", nil
 	}
-	if _, err := lsn.Parse(s); err != nil {
-		return fmt.Errorf("%w: -at: %w", errUsage, err)
+	if _, err := lsn.Parse(s); err == nil {
+		return s, nil
 	}
-	return nil
+	if d, ok := strings.CutSuffix(s, " ago"); ok {
+		dur, err := time.ParseDuration(strings.TrimSpace(d))
+		if err != nil || dur < 0 {
+			return "", fmt.Errorf("%w: -at %q: want a duration like 15m or 2h30m before \"ago\"", errUsage, s)
+		}
+		return now.Add(-dur).UTC().Format(time.RFC3339Nano), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339Nano), nil
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04:05", "2006-01-02T15:04"} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t.UTC().Format(time.RFC3339Nano), nil
+		}
+	}
+	return "", fmt.Errorf("%w: -at %q: want an LSN (0/4220), a time (2026-12-07 10:30, RFC 3339) or \"15m ago\"", errUsage, s)
+}
+
+// localTime shows an RFC 3339 time in the local zone, to the second.
+func localTime(s string) string {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return s
+	}
+	return t.Local().Format("2006-01-02 15:04:05 MST")
+}
+
+// shortTime shows an RFC 3339 time in the local zone, to the second, or "".
+func shortTime(s string) string {
+	if s == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return s
+	}
+	return t.Local().Format("2006-01-02 15:04:05")
 }
 
 func dash(s string) string {

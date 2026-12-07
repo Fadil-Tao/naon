@@ -61,12 +61,13 @@ type result struct {
 }
 
 type reply struct {
-	Status  int
-	Lsn     string
-	Baton   *string  `json:"baton"`
-	Results []result `json:"results"`
-	Message string   `json:"message"`
-	Code    string   `json:"code"`
+	Status     int
+	Lsn        string
+	CommitTime string
+	Baton      *string  `json:"baton"`
+	Results    []result `json:"results"`
+	Message    string   `json:"message"`
+	Code       string   `json:"code"`
 }
 
 func (f *fixture) send(t *testing.T, host string, baton *string, header map[string]string, reqs ...StreamRequest) reply {
@@ -93,7 +94,7 @@ func (f *fixture) send(t *testing.T, host string, baton *string, header map[stri
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode reply (status %d): %v", resp.StatusCode, err)
 	}
-	r.Status, r.Lsn = resp.StatusCode, resp.Header.Get(LsnHeader)
+	r.Status, r.Lsn, r.CommitTime = resp.StatusCode, resp.Header.Get(LsnHeader), resp.Header.Get(CommitTimeHeader)
 	return r
 }
 
@@ -496,5 +497,60 @@ func TestComputeRestartsAfterFencing(t *testing.T) {
 	}
 	if got, _ := stmtResult(t, r.Results[1]).Rows[0][0].Go(); got != "1,3" {
 		t.Fatalf("rows = %v, want 1,3", got)
+	}
+}
+
+func TestReadAtTime(t *testing.T) {
+	f := newAuthFixture(t, DefaultConfig(), "admin")
+	host := "demo.localhost"
+	token, err := f.cp.RotateToken("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	with := func(k, v string) map[string]string {
+		return map[string]string{"Authorization": auth["Authorization"], k: v}
+	}
+	f.send(t, host, nil, auth, exec("CREATE TABLE t(x)"), exec("INSERT INTO t VALUES (1)"), closeReq())
+	good := time.Now().UTC()
+	time.Sleep(20 * time.Millisecond)
+	f.send(t, host, nil, auth, exec("INSERT INTO t VALUES (2)"), closeReq())
+
+	r := f.send(t, host, nil, with(AtTimeHeader, good.Format(time.RFC3339Nano)), exec("SELECT count(*) FROM t"))
+	if r.Status != http.StatusOK || r.Lsn == "" || r.CommitTime == "" {
+		t.Fatalf("read at time = %+v", r)
+	}
+	if n, _ := stmtResult(t, r.Results[0]).Rows[0][0].Go(); n != int64(1) {
+		t.Fatalf("count at %s = %v, want 1", good.Format(time.StampMicro), n)
+	}
+	if ct, err := time.Parse(time.RFC3339Nano, r.CommitTime); err != nil || ct.After(good) {
+		t.Fatalf("commit time %q is after the asked time %s", r.CommitTime, good)
+	}
+	if r := f.send(t, host, nil, with(AtTimeHeader, "2000-01-01T00:00:00Z"), exec("SELECT 1")); r.Status != http.StatusNotFound {
+		t.Fatalf("time before any history = %+v, want 404", r)
+	}
+	if r := f.send(t, host, nil, with(AtTimeHeader, "yesterday"), exec("SELECT 1")); r.Status != http.StatusBadRequest {
+		t.Fatalf("bad time = %+v, want 400", r)
+	}
+	both := with(AtTimeHeader, good.Format(time.RFC3339Nano))
+	both[AtLsnHeader] = r.Lsn
+	if r := f.send(t, host, nil, both, exec("SELECT 1")); r.Status != http.StatusBadRequest {
+		t.Fatalf("both headers = %+v, want 400", r)
+	}
+
+	c, err := NewClient(f.url, good.Format(time.RFC3339Nano), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.url = strings.Replace(c.url, "127.0.0.1", "demo.localhost", 1)
+	res, err := c.Execute(context.Background(), "SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.Rows[0][0].Go(); n != int64(1) || c.CommitTime() == "" || c.Lsn() != r.Lsn {
+		t.Fatalf("client at time: count %v, commit %q, lsn %s; want 1 at %s", n, c.CommitTime(), c.Lsn(), r.Lsn)
+	}
+	if c.at != r.Lsn || c.atTime != "" {
+		t.Fatalf("client did not pin the resolved LSN: at %q atTime %q", c.at, c.atTime)
 	}
 }

@@ -8,12 +8,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/tenantmanager"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
+	"github.com/Fadil-Tao/naon/internal/pageserver/waldecode"
 	"github.com/Fadil-Tao/naon/internal/pageserver/walreceiver"
 	"github.com/Fadil-Tao/naon/internal/pageserver/walredo"
+	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
 
 type fixture struct {
@@ -287,5 +291,59 @@ func TestDeleteTenant(t *testing.T) {
 	}
 	if code := f.do(t, "POST", "/v1/tenant/"+tid, "", nil); code != 201 {
 		t.Fatalf("recreate after delete: %d", code)
+	}
+}
+
+func TestLsnByTimestamp(t *testing.T) {
+	f := newFixture(t)
+	tid, root := ids.NewTenantID().String(), ids.NewTimelineID().String()
+	if code := f.do(t, "POST", "/v1/tenant/"+tid, "", nil); code != 201 {
+		t.Fatalf("create tenant: %d", code)
+	}
+	if code := f.do(t, "POST", "/v1/tenant/"+tid+"/timeline", timelineBody(root, "0/100", "", ""), nil); code != 201 {
+		t.Fatalf("create timeline: %d", code)
+	}
+	tl, _ := f.manager.Timeline(mustTenant(t, tid), mustTimeline(t, root))
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	d, err := waldecode.NewSQLite(tl.LastRecordLsn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ends []lsn.Lsn
+	for i := range 3 {
+		var rec []byte
+		rec, _ = walrecord.Append(rec, walrecord.TxnPart{Images: []walrecord.PageImage{{Page: 1, Data: []byte("x")}}})
+		rec, _ = walrecord.Append(rec, walrecord.Commit{TxnID: uint64(i + 1), Timestamp: t0.Add(time.Duration(i) * time.Minute).UnixNano()})
+		d.Feed(rec)
+		b, ok, err := d.Next()
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if err := tl.PutBatch(b.Puts, b.EndLsn); err != nil {
+			t.Fatal(err)
+		}
+		ends = append(ends, b.EndLsn)
+	}
+	path := "/v1/tenant/" + tid + "/timeline/" + root + "/lsn_by_timestamp?timestamp="
+
+	var got LsnByTimestampResponse
+	if code := f.do(t, "GET", path+"2026-12-07T10:01:30Z", "", &got); code != 200 || !got.Found || got.Lsn != ends[1].String() || got.CommitTime != "2026-12-07T10:01:00Z" {
+		t.Fatalf("10:01:30 = %d %+v, want commit 2 at %s", code, got, ends[1])
+	}
+	got = LsnByTimestampResponse{}
+	if code := f.do(t, "GET", path+"2026-12-07T09:00:00Z", "", &got); code != 200 || got.Found || !strings.Contains(got.Msg, "no commit") {
+		t.Fatalf("09:00 = %d %+v, want not found", code, got)
+	}
+	if code := f.do(t, "GET", path+"yesterday", "", nil); code != 400 {
+		t.Fatalf("bad timestamp: %d, want 400", code)
+	}
+	if code := f.do(t, "GET", "/v1/tenant/"+tid+"/timeline/"+ids.NewTimelineID().String()+"/lsn_by_timestamp?timestamp=2026-12-07T10:00:00Z", "", nil); code != 404 {
+		t.Fatalf("unknown timeline: %d, want 404", code)
+	}
+
+	var info TimelineInfo
+	if code := f.do(t, "GET", "/v1/tenant/"+tid+"/timeline/"+root, "", &info); code != 200 ||
+		info.OldestCommitTime != "2026-12-07T10:00:00Z" || info.LastCommitTime != "2026-12-07T10:02:00Z" {
+		t.Fatalf("timeline info = %d %+v", code, info)
 	}
 }

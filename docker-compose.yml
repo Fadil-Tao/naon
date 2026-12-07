@@ -134,6 +134,7 @@ configs:
       checkpoint_distance = 1048576
       checkpoint_timeout  = "30s"
       gc_horizon          = 1048576
+      gc_retention        = "10m"
       remote_storage = { endpoint = "s3:8333", bucket_name = "naon", bucket_region = "us-east-1" }
       safekeepers = [
         { addr = "sk1:5454", http = "http://sk1:7676" },

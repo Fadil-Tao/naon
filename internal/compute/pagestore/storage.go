@@ -16,8 +16,9 @@ import (
 
 const mergeGap = 8
 
-// maxWrite caps one WAL write. A transaction bigger than this goes out as
-// TxnPart chunks and a Commit, each write holding whole records only.
+// maxWrite caps one WAL write. A transaction goes out as TxnPart records and
+// a Commit stamped with the commit time: in one write when it fits, else in
+// several, each holding whole records only.
 var maxWrite = 8 << 20
 
 var (
@@ -172,9 +173,6 @@ func (s *storage) sync() error {
 }
 
 func (s *storage) writeTxn(tx walrecord.Transaction) (lsn.Lsn, error) {
-	if rec, err := walrecord.Append(nil, tx); err == nil && len(rec) <= maxWrite {
-		return s.wal.Write(rec)
-	}
 	var buf []byte
 	var part walrecord.TxnPart
 	size := 0

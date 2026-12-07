@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -27,6 +28,7 @@ var (
 	ErrMainBranch  = errors.New("controlplane: main can't be deleted, drop the database instead")
 	ErrHasChildren = errors.New("controlplane: branch has child branches")
 	ErrDropping    = errors.New("controlplane: database is being dropped, run drop again to finish")
+	ErrNoHistory   = errors.New("controlplane: no history at that time")
 )
 
 type ControlPlane struct {
@@ -309,6 +311,8 @@ type BranchStatus struct {
 	RemoteConsistentLsn string
 	CommitLsn           string
 	SafekeepersUp       int
+	OldestCommitTime    string
+	LastCommitTime      string
 	Err                 error
 }
 
@@ -342,6 +346,7 @@ func (c *ControlPlane) Status(ctx context.Context, db string) ([]BranchStatus, e
 			st.Err = err
 		} else {
 			st.LastRecordLsn, st.DiskConsistentLsn, st.RemoteConsistentLsn = info.LastRecordLsn, info.DiskConsistentLsn, info.RemoteConsistentLsn
+			st.OldestCommitTime, st.LastCommitTime = info.OldestCommitTime, info.LastCommitTime
 		}
 		commit, up := c.commitLsn(ctx, tenant, tl)
 		st.SafekeepersUp = up
@@ -351,6 +356,38 @@ func (c *ControlPlane) Status(ctx context.Context, db string) ([]BranchStatus, e
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// LsnAt returns the LSN and time of the last commit on db/branch at or before
+// ts, asking the pageserver to search its commit times.
+func (c *ControlPlane) LsnAt(ctx context.Context, db, branch string, ts time.Time) (lsn.Lsn, time.Time, error) {
+	tenant, tl, err := c.lookup(db, branch)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	u := c.cfg.Pageserver.HTTP + "/v1/tenant/" + tenant.String() + "/timeline/" + tl.String() +
+		"/lsn_by_timestamp?timestamp=" + url.QueryEscape(ts.UTC().Format(time.RFC3339Nano))
+	// Let the pageserver catch up with what the safekeepers committed, so a
+	// time just after a write sees that write.
+	if commit, up := c.commitLsn(ctx, tenant, tl); up > 0 {
+		u += "&wait_lsn=" + url.QueryEscape(commit.String())
+	}
+	var out pshttp.LsnByTimestampResponse
+	if err := c.get(ctx, u, &out); err != nil {
+		return 0, time.Time{}, err
+	}
+	if !out.Found {
+		return 0, time.Time{}, fmt.Errorf("%w: %s/%s at %s: %s", ErrNoHistory, db, branch, ts.UTC().Format(time.RFC3339), out.Msg)
+	}
+	at, err := lsn.Parse(out.Lsn)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("%w: pageserver lsn %q: %w", ErrService, out.Lsn, err)
+	}
+	when, err := time.Parse(time.RFC3339Nano, out.CommitTime)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("%w: pageserver commit time %q: %w", ErrService, out.CommitTime, err)
+	}
+	return at, when, nil
 }
 
 func (c *ControlPlane) commitLsn(ctx context.Context, tenant ids.TenantID, tl ids.TimelineID) (lsn.Lsn, int) {

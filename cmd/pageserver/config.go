@@ -21,6 +21,7 @@ type Config struct {
 	CheckpointDistance uint64         `toml:"checkpoint_distance"`
 	CheckpointTimeout  time.Duration  `toml:"checkpoint_timeout"`
 	GCHorizon          uint64         `toml:"gc_horizon"`
+	GCRetention        time.Duration  `toml:"gc_retention"`
 	GCPeriod           time.Duration  `toml:"gc_period"`
 	Safekeepers        []Safekeeper   `toml:"safekeepers"`
 	RemoteStorage      *RemoteStorage `toml:"remote_storage"`
@@ -48,6 +49,7 @@ func defaultConfig() Config {
 		CheckpointDistance: timeline.DefaultConfig().CheckpointDistance,
 		CheckpointTimeout:  timeline.DefaultConfig().CheckpointTimeout,
 		GCHorizon:          timeline.DefaultConfig().GCHorizon,
+		GCRetention:        24 * time.Hour,
 		GCPeriod:           timeline.DefaultConfig().GCPeriod,
 	}
 }

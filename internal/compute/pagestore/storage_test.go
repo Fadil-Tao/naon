@@ -43,26 +43,29 @@ func (w *fakeWAL) count() int {
 	return len(w.writes)
 }
 
+// transaction returns write i as one transaction: its TxnParts merged, after
+// checking the write is whole records ending in a Commit with a timestamp.
 func (w *fakeWAL) transaction(t *testing.T, i int) walrecord.Transaction {
 	t.Helper()
 	w.mu.Lock()
 	data := w.writes[i]
 	w.mu.Unlock()
-	d, err := walrecord.NewDecoder(0)
-	if err != nil {
-		t.Fatal(err)
+	recs := decodeWrite(t, data)
+	if len(recs) < 2 {
+		t.Fatalf("write %d: %d records, want parts and a Commit", i, len(recs))
 	}
-	d.Feed(data)
-	rec, ok, err := d.Next()
-	if err != nil || !ok {
-		t.Fatalf("write %d: decode = %v, %v", i, ok, err)
+	c, ok := recs[len(recs)-1].(walrecord.Commit)
+	if !ok || c.Timestamp == 0 {
+		t.Fatalf("write %d: last record %#v, want a Commit with a timestamp", i, recs[len(recs)-1])
 	}
-	if d.Pending() != 0 {
-		t.Fatalf("write %d: %d bytes after the record", i, d.Pending())
-	}
-	tx, ok := rec.Rec.(walrecord.Transaction)
-	if !ok {
-		t.Fatalf("write %d: record is %T, want Transaction", i, rec.Rec)
+	var tx walrecord.Transaction
+	for _, rec := range recs[:len(recs)-1] {
+		p, ok := rec.(walrecord.TxnPart)
+		if !ok {
+			t.Fatalf("write %d: record is %T, want TxnPart", i, rec)
+		}
+		tx.Images = append(tx.Images, p.Images...)
+		tx.Patches = append(tx.Patches, p.Patches...)
 	}
 	return tx
 }
@@ -402,8 +405,8 @@ func TestStorageBigTransactionIsChunked(t *testing.T) {
 	if err := s.sync(); err != nil || wal.count() == 0 {
 		t.Fatal(err)
 	}
-	if _, ok := decodeWrite(t, wal.writes[len(wal.writes)-1])[0].(walrecord.Transaction); !ok {
-		t.Fatal("small transaction after a big one is not a single Transaction record")
+	if recs := decodeWrite(t, wal.writes[len(wal.writes)-1]); len(recs) != 2 {
+		t.Fatalf("small transaction after a big one is %d records, want one part and a Commit", len(recs))
 	}
 }
 

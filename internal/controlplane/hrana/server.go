@@ -23,9 +23,11 @@ import (
 )
 
 const (
-	LsnHeader   = "Naon-Lsn"
-	AtLsnHeader = "Naon-At-Lsn"
-	maxBody     = 16 << 20
+	LsnHeader        = "Naon-Lsn"
+	AtLsnHeader      = "Naon-At-Lsn"
+	AtTimeHeader     = "Naon-At-Time"
+	CommitTimeHeader = "Naon-Commit-Time"
+	maxBody          = 16 << 20
 )
 
 type Config struct {
@@ -113,7 +115,7 @@ func fail(w http.ResponseWriter, code int, e *Error) {
 
 func status(err error) int {
 	switch {
-	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
+	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch), errors.Is(err, controlplane.ErrNoHistory):
 		return http.StatusNotFound
 	case errors.Is(err, controlplane.ErrClosed), errors.Is(err, proposer.ErrNoQuorum), errors.Is(err, context.DeadlineExceeded):
 		return http.StatusServiceUnavailable
@@ -127,8 +129,8 @@ func (s *Server) pipeline(w http.ResponseWriter, r *http.Request, db, branch str
 		fail(w, http.StatusBadRequest, protoError("PROTO_ERROR", "bad pipeline request: %v", err))
 		return
 	}
-	if at := r.Header.Get(AtLsnHeader); at != "" {
-		s.readAt(w, r, db, branch, at, req)
+	if at, atTime := r.Header.Get(AtLsnHeader), r.Header.Get(AtTimeHeader); at != "" || atTime != "" {
+		s.readAt(w, r, db, branch, at, atTime, req)
 		return
 	}
 	st, err := s.take(req.Baton, db, branch)
@@ -179,15 +181,36 @@ func (s *Server) pipeline(w http.ResponseWriter, r *http.Request, db, branch str
 	httputils.Reply(w, http.StatusOK, resp)
 }
 
-func (s *Server) readAt(w http.ResponseWriter, r *http.Request, db, branch, at string, req PipelineRequest) {
+// readAt runs read-only at a past point: an LSN, or the last commit at or
+// before a time, which is resolved here and reported back with its LSN.
+func (s *Server) readAt(w http.ResponseWriter, r *http.Request, db, branch, at, atTime string, req PipelineRequest) {
 	if req.Baton != nil {
-		fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "%s requests cannot use a baton", AtLsnHeader))
+		fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "%s and %s requests cannot use a baton", AtLsnHeader, AtTimeHeader))
 		return
 	}
-	point, err := lsn.Parse(at)
-	if err != nil {
-		fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "%s: %v", AtLsnHeader, err))
+	if at != "" && atTime != "" {
+		fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "send %s or %s, not both", AtLsnHeader, AtTimeHeader))
 		return
+	}
+	var point lsn.Lsn
+	var err error
+	if at != "" {
+		if point, err = lsn.Parse(at); err != nil {
+			fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "%s: %v", AtLsnHeader, err))
+			return
+		}
+	} else {
+		ts, terr := time.Parse(time.RFC3339Nano, atTime)
+		if terr != nil {
+			fail(w, http.StatusBadRequest, protoError("ARGS_INVALID", "%s: want an RFC 3339 time: %v", AtTimeHeader, terr))
+			return
+		}
+		var when time.Time
+		if point, when, err = s.cp.LsnAt(r.Context(), db, branch, ts); err != nil {
+			fail(w, status(err), &Error{Message: err.Error()})
+			return
+		}
+		w.Header().Set(CommitTimeHeader, when.UTC().Format(time.RFC3339Nano))
 	}
 	sess, err := s.cp.OpenReader(db, branch, point)
 	if err != nil {

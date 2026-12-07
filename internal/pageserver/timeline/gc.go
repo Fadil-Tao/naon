@@ -115,6 +115,20 @@ func (t *Timeline) GC(ctx context.Context, horizon uint64) (GCResult, error) {
 	}
 
 	cutoff := t.cutoffFor(horizon)
+	if t.cfg.GCRetention > 0 && t.dependencies.RetentionLsn != nil {
+		now := time.Now
+		if t.cfg.now != nil {
+			now = t.cfg.now
+		}
+		keep, ok, err := t.dependencies.RetentionLsn(ctx, t, now().Add(-t.cfg.GCRetention))
+		if err != nil {
+			return GCResult{}, fmt.Errorf("timeline: retention: %w", err)
+		}
+		if !ok {
+			keep = t.LatestGCCutoffLsn()
+		}
+		cutoff = min(cutoff, keep)
+	}
 	if cutoff <= t.LatestGCCutoffLsn() {
 		return GCResult{Cutoff: t.LatestGCCutoffLsn()}, nil
 	}

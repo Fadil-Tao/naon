@@ -51,7 +51,8 @@ func TestSQLiteKeySpace(t *testing.T) {
 	put(32, []byte("short"))
 
 	ks, err := SQLiteKeySpace(ctx, tl, 8)
-	want := key.FromRanges(key.KeyRange{Start: PageKey(1), End: PageKey(6)})
+	end, _ := CommitTimeKey.Next()
+	want := key.FromRanges(key.KeyRange{Start: PageKey(1), End: PageKey(6)}, key.KeyRange{Start: CommitTimeKey, End: end})
 	if err != nil || !ks.Equal(want) {
 		t.Fatalf("5 pages: %v, %v", ks, err)
 	}
