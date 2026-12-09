@@ -788,3 +788,19 @@ func TestBranchByTime(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedDatabaseNames(t *testing.T) {
+	cp := newCluster(t).controlPlane(t)
+	ctx := context.Background()
+	for _, name := range []string{"www", "mail", "api", "admin"} {
+		if _, _, err := cp.CreateDatabase(ctx, name); !errors.Is(err, ErrBadName) || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("create %s: %v, want reserved", name, err)
+		}
+	}
+	if _, _, err := cp.CreateDatabase(ctx, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.Branch(ctx, "shop", "www", "main", 0); err != nil {
+		t.Fatalf("branch named www: %v, want allowed (branch hostnames are www--shop.<domain>)", err)
+	}
+}

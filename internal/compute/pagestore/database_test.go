@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/lsn"
@@ -120,8 +118,15 @@ func TestCreateInsertSelect(t *testing.T) {
 
 	exec(t, db, "INSERT INTO t VALUES (1), (2)")
 	insert := wal.transaction(t, 1)
-	if len(insert.Images) != 0 || len(insert.Patches) != 1 || insert.Patches[0].Page != 2 {
-		t.Fatalf("INSERT record: images %v, patches %+v, want one patch of page 2", imagePages(insert), insert.Patches)
+	// page 1 carries SQLite's change counter, which other connections read to
+	// notice a commit
+	if len(insert.Images) != 0 || len(insert.Patches) != 2 || insert.Patches[0].Page != 1 || insert.Patches[1].Page != 2 {
+		t.Fatalf("INSERT record: images %v, patches %+v, want patches of pages 1 and 2", imagePages(insert), insert.Patches)
+	}
+	for _, r := range insert.Patches[0].Ranges {
+		if (r.Off < 24 || r.Off+uint32(len(r.Data)) > 28) && (r.Off < 92 || r.Off+uint32(len(r.Data)) > 96) {
+			t.Fatalf("page 1 patch touches %d+%d, want only the change counter", r.Off, len(r.Data))
+		}
 	}
 	if got := len(wal.writes[1]); got > 500 {
 		t.Fatalf("INSERT record is %d bytes, want under 500", got)
@@ -241,8 +246,11 @@ func TestFailedCommitBreaksDatabase(t *testing.T) {
 		t.Fatal("INSERT succeeded, want error")
 	}
 	var n int
-	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err == nil || !strings.Contains(err.Error(), ErrBroken.Error()) {
-		t.Fatalf("SELECT after failed commit: %v, want broken error", err)
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err == nil {
+		t.Fatal("SELECT after failed commit succeeded")
+	}
+	if !errors.Is(db.Err(), ErrBroken) {
+		t.Fatalf("Err() = %v, want ErrBroken", db.Err())
 	}
 	if db.CommitLsn() != before || wal.count() != 1 {
 		t.Fatalf("lsn %s with %d writes, want %s with 1", db.CommitLsn(), wal.count(), before)
@@ -254,32 +262,6 @@ func TestTempTables(t *testing.T) {
 	exec(t, db, "CREATE TEMP TABLE scratch AS SELECT value AS x, randomblob(200) AS pad FROM generate_series(1, 30000)")
 	if got := ints(t, db, "SELECT count(*) FROM scratch"); !slices.Equal(got, []int{30000}) {
 		t.Fatalf("temp rows = %v, want [30000]", got)
-	}
-}
-
-func TestOneConnection(t *testing.T) {
-	db := openDB(t, t.Name(), newFakeWAL(0x100), newFake(), 0x100)
-	exec(t, db, "CREATE TABLE t(x)", "INSERT INTO t SELECT value FROM generate_series(1, 100)")
-	rows, err := db.Query("SELECT x FROM t")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rows.Next() {
-		t.Fatal(rows.Err())
-	}
-	done := make(chan error, 1)
-	go func() {
-		var n int
-		done <- db.QueryRow("SELECT count(*) FROM t").Scan(&n)
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("second query ran while the first held the connection: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	rows.Close()
-	if err := <-done; err != nil {
-		t.Fatalf("second query after the first finished: %v", err)
 	}
 }
 

@@ -5,15 +5,18 @@ import (
 	"errors"
 	"fmt"
 
-	_ "github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/driver"
 
 	"github.com/Fadil-Tao/naon/internal/lsn"
 )
 
 const pragmas = "&_pragma=page_size(8192)" +
 	"&_pragma=journal_mode(memory)" +
-	"&_pragma=locking_mode(exclusive)" +
 	"&_pragma=synchronous(full)"
+
+// MaxConns is how many connections a branch's compute keeps. Each reads its
+// own snapshot, so readers don't queue behind a writer or a long query.
+const MaxConns = 8
 
 var ErrInUse = errors.New("pagestore: database name already open")
 
@@ -36,9 +39,10 @@ func Open(name string, wal WAL, pageserver Pageserver, start lsn.Lsn) (*Database
 	registry[name] = s
 	registryMu.Unlock()
 
-	db, err := sql.Open("sqlite3", "file:"+name+"?vfs="+vfsName+pragmas)
+	db, err := driver.Open("file:"+name+"?vfs="+vfsName+pragmas, SetupConn, ForgetConn)
 	if err == nil {
-		db.SetMaxOpenConns(1)
+		db.SetMaxOpenConns(MaxConns)
+		db.SetMaxIdleConns(MaxConns)
 		err = db.Ping()
 	}
 	if err != nil {

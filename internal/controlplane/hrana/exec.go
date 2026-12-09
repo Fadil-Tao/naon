@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/ncruces/go-sqlite3"
+
+	"github.com/Fadil-Tao/naon/internal/compute/pagestore"
 )
 
 var errorNames = map[sqlite3.ErrorCode]string{
@@ -27,14 +29,22 @@ func errorOf(err error) *Error {
 		return e
 	}
 	var se *sqlite3.Error
-	if errors.As(err, &se) {
-		code := "SQLITE_ERROR"
-		if name, ok := errorNames[se.Code()]; ok {
-			code = "SQLITE_" + name
-		}
-		return &Error{Message: strings.TrimPrefix(se.Error(), "sqlite3: "), Code: code}
+	var xc sqlite3.ExtendedErrorCode // a plain sqlite3.ErrorCode converts to this too
+	switch {
+	case errors.As(err, &se):
+		return sqliteError(se.Code(), se.Error())
+	case errors.As(err, &xc):
+		return sqliteError(xc.Code(), xc.Error())
 	}
 	return &Error{Message: err.Error()}
+}
+
+func sqliteError(c sqlite3.ErrorCode, msg string) *Error {
+	code := "SQLITE_ERROR"
+	if name, ok := errorNames[c]; ok {
+		code = "SQLITE_" + name
+	}
+	return &Error{Message: strings.TrimPrefix(msg, "sqlite3: "), Code: code}
 }
 
 func protoError(code, format string, args ...any) *Error {
@@ -57,15 +67,29 @@ func (s *session) sqlText(sql *string, id *int32) (string, error) {
 	return "", protoError("ARGS_INVALID", "statement needs sql or sql_id")
 }
 
-func rewrite(sql string) string {
+// rewrite turns libSQL's BEGIN TRANSACTION READONLY into a deferred
+// transaction on a query_only connection; endReadOnly lifts it when the
+// transaction is over.
+func (s *session) rewrite(sql string) (string, error) {
 	if strings.EqualFold(strings.Join(strings.Fields(strings.TrimRight(strings.TrimSpace(sql), ";")), " "), "BEGIN TRANSACTION READONLY") {
-		return "BEGIN DEFERRED"
+		err := pagestore.Internal(s.conn, func() error { return s.conn.Exec("PRAGMA query_only = ON") })
+		return "BEGIN DEFERRED", err
 	}
-	return sql
+	return sql, nil
+}
+
+func endReadOnly(c *sqlite3.Conn) {
+	if c.GetAutocommit() {
+		pagestore.Internal(c, func() error { return c.Exec("PRAGMA query_only = OFF") })
+	}
 }
 
 func (s *session) prepare(sql string) (*sqlite3.Stmt, error) {
-	stmt, tail, err := s.conn.Prepare(rewrite(sql))
+	sql, err := s.rewrite(sql)
+	if err != nil {
+		return nil, err
+	}
+	stmt, tail, err := s.conn.Prepare(sql)
 	if err != nil {
 		return nil, err
 	}

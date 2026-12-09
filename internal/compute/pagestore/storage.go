@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ncruces/go-sqlite3/vfs"
+
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/walrecord"
 )
@@ -31,20 +33,42 @@ type WAL interface {
 	Write(data []byte) (lsn.Lsn, error)
 }
 
+// storage is one branch's database file, shared by every connection of its
+// compute. Committed pages are kept per version (one version per commit):
+// a connection holding a read lock reads the version it pinned, so readers
+// never wait for the writer and never see its uncommitted pages, and the
+// writer never waits for readers. Pages unchanged since the compute opened
+// come from the pageserver at the open LSN.
 type storage struct {
 	wal    WAL
 	reader *Reader
 
 	mu            sync.Mutex
-	open          bool
+	opens         int
 	pageSize      int64
-	size          int64
-	committedSize int64
-	pages         map[uint32][]byte
-	dirty         map[uint32][]byte
+	ver           uint64                   // latest committed version
+	versions      map[uint32][]pageVersion // pages committed since open, oldest first
+	base          map[uint32][]byte        // pages as of open, fetched on demand
+	sizes         []sizeVersion            // file size per version, oldest first
+	committedSize int64                    // size at s.ver
+	pins          map[uint64]int           // versions pinned by readers
+	multi         map[uint32]bool          // pages holding more than one version
+	writer        *file                    // holds RESERVED or more
+	size          int64                    // the writer's file size
+	dirty         map[uint32][]byte        // the writer's uncommitted pages
 	commitLsn     lsn.Lsn
 	txnID         uint64
 	broken        error
+}
+
+type pageVersion struct {
+	ver  uint64
+	data []byte
+}
+
+type sizeVersion struct {
+	ver  uint64
+	size int64
 }
 
 func newStorage(wal WAL, reader *Reader, start lsn.Lsn) (*storage, error) {
@@ -62,7 +86,11 @@ func newStorage(wal WAL, reader *Reader, start lsn.Lsn) (*storage, error) {
 		pageSize:      int64(pageSize),
 		size:          size,
 		committedSize: size,
-		pages:         make(map[uint32][]byte),
+		sizes:         []sizeVersion{{0, size}},
+		versions:      make(map[uint32][]pageVersion),
+		base:          make(map[uint32][]byte),
+		pins:          make(map[uint64]int),
+		multi:         make(map[uint32]bool),
 		dirty:         make(map[uint32][]byte),
 		commitLsn:     start,
 	}, nil
@@ -80,9 +108,64 @@ func (s *storage) err() error {
 	return s.broken
 }
 
+// readAt reads as the writer: its uncommitted pages over the latest version.
 func (s *storage) readAt(p []byte, off int64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.readWriter(p, off)
+}
+
+// readFor reads what connection f may see: the writer's view if f is the
+// writer, else the version f pinned (the latest one if f holds no lock).
+func (s *storage) readFor(f *file, p []byte, off int64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f == s.writer {
+		return s.readWriter(p, off)
+	}
+	return s.readVersion(s.viewOf(f), p, off)
+}
+
+func (s *storage) sizeFor(f *file) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.broken != nil {
+		return 0, s.broken
+	}
+	if f == s.writer {
+		return s.size, nil
+	}
+	return s.sizeAt(s.viewOf(f)), nil
+}
+
+func (s *storage) viewOf(f *file) uint64 {
+	if f.level >= vfs.LOCK_SHARED {
+		return f.snap
+	}
+	return s.ver
+}
+
+func (s *storage) readVersion(v uint64, p []byte, off int64) (int, error) {
+	if s.broken != nil {
+		return 0, s.broken
+	}
+	size := s.sizeAt(v)
+	n := 0
+	for n < len(p) {
+		pos := off + int64(n)
+		if pos >= size {
+			return n, io.EOF
+		}
+		data, err := s.pageAt(uint32(pos/s.pageSize+1), v)
+		if err != nil {
+			return n, err
+		}
+		n += copy(p[n:], data[pos%s.pageSize:])
+	}
+	return n, nil
+}
+
+func (s *storage) readWriter(p []byte, off int64) (int, error) {
 	if s.broken != nil {
 		return 0, s.broken
 	}
@@ -161,15 +244,95 @@ func (s *storage) sync() error {
 		}
 		s.commitLsn = end
 	}
-	maps.Copy(s.pages, s.dirty)
-	for no := range s.pages {
-		if s.beyond(no, s.size) {
-			delete(s.pages, no)
+	if len(s.dirty) > 0 || s.size != s.committedSize {
+		s.ver++
+		for no, data := range s.dirty {
+			if s.beyond(no, s.size) {
+				continue
+			}
+			s.versions[no] = append(s.versions[no], pageVersion{s.ver, data})
+			if len(s.versions[no]) > 1 {
+				s.multi[no] = true
+			}
 		}
+		if s.size != s.committedSize {
+			s.sizes = append(s.sizes, sizeVersion{s.ver, s.size})
+		}
+		s.committedSize = s.size
 	}
-	s.committedSize = s.size
 	clear(s.dirty)
 	return nil
+}
+
+// prune drops page versions no pinned reader can see: for each page, all
+// but the newest version at or before the oldest pin.
+func (s *storage) prune() {
+	oldest := s.ver
+	for v := range s.pins {
+		oldest = min(oldest, v)
+	}
+	for no := range s.multi {
+		vs := s.versions[no]
+		keep := 0
+		for i, pv := range vs {
+			if pv.ver <= oldest {
+				keep = i
+			}
+		}
+		if keep > 0 {
+			s.versions[no] = slices.Clone(vs[keep:])
+		}
+		if len(s.versions[no]) <= 1 {
+			delete(s.multi, no)
+		}
+	}
+	keep := 0
+	for i, sv := range s.sizes {
+		if sv.ver <= oldest {
+			keep = i
+		}
+	}
+	s.sizes = s.sizes[keep:]
+}
+
+func (s *storage) unpin(v uint64) {
+	if s.pins[v]--; s.pins[v] <= 0 {
+		delete(s.pins, v)
+	}
+}
+
+func (s *storage) sizeAt(v uint64) int64 {
+	size := s.sizes[0].size
+	for _, sv := range s.sizes {
+		if sv.ver <= v {
+			size = sv.size
+		}
+	}
+	return size
+}
+
+// pageAt is page no as of version v: its newest version at or before v, or
+// the page as it was when the compute opened.
+func (s *storage) pageAt(no uint32, v uint64) ([]byte, error) {
+	vs := s.versions[no]
+	for i := len(vs) - 1; i >= 0; i-- {
+		if vs[i].ver <= v {
+			return vs[i].data, nil
+		}
+	}
+	if data, ok := s.base[no]; ok {
+		return data, nil
+	}
+	data := make([]byte, s.pageSize)
+	n, err := s.reader.ReadAt(data, int64(no-1)*s.pageSize)
+	if errors.Is(err, io.EOF) && n < len(data) {
+		return nil, fmt.Errorf("%w: page %d", ErrMissing, no)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	s.base[no] = data
+	return data, nil
 }
 
 func (s *storage) writeTxn(tx walrecord.Transaction) (lsn.Lsn, error) {
@@ -270,19 +433,7 @@ func (s *storage) current(no uint32) ([]byte, error) {
 }
 
 func (s *storage) committed(no uint32) ([]byte, error) {
-	if data, ok := s.pages[no]; ok {
-		return data, nil
-	}
-	data := make([]byte, s.pageSize)
-	n, err := s.reader.ReadAt(data, int64(no-1)*s.pageSize)
-	if errors.Is(err, io.EOF) && n < len(data) {
-		return nil, fmt.Errorf("%w: page %d", ErrMissing, no)
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	s.pages[no] = data
-	return data, nil
+	return s.pageAt(no, s.ver)
 }
 
 func (s *storage) beyond(no uint32, size int64) bool {

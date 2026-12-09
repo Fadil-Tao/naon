@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 
+	"github.com/Fadil-Tao/naon/internal/compute/pagestore"
 	"github.com/Fadil-Tao/naon/internal/compute/proposer"
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/httputils"
@@ -113,6 +115,19 @@ func fail(w http.ResponseWriter, code int, e *Error) {
 	httputils.Reply(w, code, e)
 }
 
+// serverError carries a code a client can act on for the errors it can
+// cause; @libsql/client shows the code next to the message.
+func serverError(err error) *Error {
+	e := &Error{Message: err.Error()}
+	switch {
+	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch):
+		e.Code = "NAMESPACE_NOT_FOUND"
+	case errors.Is(err, controlplane.ErrNoHistory):
+		e.Code = "NO_HISTORY"
+	}
+	return e
+}
+
 func status(err error) int {
 	switch {
 	case errors.Is(err, controlplane.ErrNoDatabase), errors.Is(err, controlplane.ErrNoBranch), errors.Is(err, controlplane.ErrNoHistory):
@@ -143,7 +158,7 @@ func (s *Server) pipeline(w http.ResponseWriter, r *http.Request, db, branch str
 		sess, err := s.computes.Writer(db, branch)
 		if err != nil {
 			release(st)
-			fail(w, status(err), &Error{Message: err.Error()})
+			fail(w, status(err), serverError(err))
 			return
 		}
 		conn, err := sess.DB.Conn(ctx)
@@ -207,14 +222,14 @@ func (s *Server) readAt(w http.ResponseWriter, r *http.Request, db, branch, at, 
 		}
 		var when time.Time
 		if point, when, err = s.cp.LsnAt(r.Context(), db, branch, ts); err != nil {
-			fail(w, status(err), &Error{Message: err.Error()})
+			fail(w, status(err), serverError(err))
 			return
 		}
 		w.Header().Set(CommitTimeHeader, when.UTC().Format(time.RFC3339Nano))
 	}
 	sess, err := s.cp.OpenReader(db, branch, point)
 	if err != nil {
-		fail(w, status(err), &Error{Message: err.Error()})
+		fail(w, status(err), serverError(err))
 		return
 	}
 	defer sess.Close()
@@ -250,6 +265,7 @@ func run(ctx context.Context, conn *sql.Conn, sqls map[int32]string, reqs []Stre
 				continue
 			}
 			resp, err := sess.handle(req)
+			endReadOnly(c)
 			if err != nil {
 				results = append(results, StreamResult{Type: "error", Error: errorOf(err)})
 				continue
@@ -272,9 +288,20 @@ func release(st *stream) {
 	if st.conn == nil {
 		return
 	}
+	// The connection goes back to the branch's pool: roll back what the
+	// stream left open and reset its settings, or drop it if it holds state
+	// a reset can't clear.
 	st.conn.Raw(func(dc any) error {
-		if raw, ok := dc.(interface{ Raw() *sqlite3.Conn }); ok && !raw.Raw().GetAutocommit() {
-			raw.Raw().Exec("ROLLBACK")
+		raw, ok := dc.(interface{ Raw() *sqlite3.Conn })
+		if !ok {
+			return driver.ErrBadConn
+		}
+		c := raw.Raw()
+		if !c.GetAutocommit() {
+			c.Exec("ROLLBACK")
+		}
+		if !pagestore.ResetConn(c) {
+			return driver.ErrBadConn
 		}
 		return nil
 	})

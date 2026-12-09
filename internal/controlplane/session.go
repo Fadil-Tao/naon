@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/vfs/readervfs"
 
 	"github.com/Fadil-Tao/naon/internal/compute/pagestore"
@@ -101,7 +102,7 @@ func (c *ControlPlane) OpenReader(db, branch string, at lsn.Lsn) (*Session, erro
 	readervfs.Create(name, pagestore.NewReader(pages, at))
 	s := &Session{ReadOnly: true, lsn: func() lsn.Lsn { return at }}
 	s.closers = append(s.closers, pages.Close, func() error { readervfs.Delete(name); return nil })
-	d, err := sql.Open("sqlite3", "file:"+name+"?vfs=reader")
+	d, err := driver.Open("file:"+name+"?vfs=reader", pagestore.SetupConn, pagestore.ForgetConn)
 	if err == nil {
 		d.SetMaxOpenConns(1)
 		err = d.Ping()

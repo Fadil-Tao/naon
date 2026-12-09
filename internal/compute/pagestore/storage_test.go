@@ -186,34 +186,60 @@ func TestStorageNearbyChangesMerge(t *testing.T) {
 	}
 }
 
-func TestVFSOpenOnce(t *testing.T) {
+func TestVFSLocks(t *testing.T) {
 	s := newTestStorage(t, newFakeWAL(0x100))
 	name := t.Name()
 	registryMu.Lock()
 	registry[name] = s
 	registryMu.Unlock()
 	t.Cleanup(func() { unregister(name) })
+	open := func() *file {
+		f, _, err := pageVFS{}.Open(name, vfs.OPEN_MAIN_DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f.(*file)
+	}
+	lock := func(f *file, l vfs.LockLevel, want error) {
+		t.Helper()
+		if err := f.Lock(l); !errors.Is(err, want) && err != want {
+			t.Fatalf("lock %v: %v, want %v", l, err, want)
+		}
+	}
+	a, b := open(), open()
+	lock(a, vfs.LOCK_SHARED, nil)
+	lock(b, vfs.LOCK_SHARED, nil)
+	lock(a, vfs.LOCK_RESERVED, nil)
+	lock(b, vfs.LOCK_RESERVED, sqlite3.BUSY)
+	lock(a, vfs.LOCK_EXCLUSIVE, nil) // readers don't hold it up
 
-	f, _, err := pageVFS{}.Open(name, vfs.OPEN_MAIN_DB)
-	if err != nil {
+	if _, err := a.WriteAt(filled(512, 7), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := (pageVFS{}).Open(name, vfs.OPEN_MAIN_DB); !errors.Is(err, sqlite3.BUSY) {
-		t.Fatalf("second open: %v, want BUSY", err)
+	if n, _ := b.Size(); n != 0 {
+		t.Fatalf("reader sees the writer's uncommitted size %d", n)
 	}
-	if err := f.Close(); err != nil {
+	if err := a.Sync(0); err != nil {
 		t.Fatal(err)
 	}
-	again, _, err := pageVFS{}.Open(name, vfs.OPEN_MAIN_DB)
-	if err != nil {
-		t.Fatalf("open after close: %v", err)
+	if n, _ := b.Size(); n != 0 {
+		t.Fatalf("reader's pinned snapshot moved to size %d", n)
 	}
-	again.Close()
-	if _, _, err := (pageVFS{}).Open("missing", vfs.OPEN_MAIN_DB); !errors.Is(err, sqlite3.CANTOPEN) {
-		t.Fatalf("unknown name: %v, want CANTOPEN", err)
+	a.Unlock(vfs.LOCK_SHARED)
+	if n, _ := a.Size(); n != 512 {
+		t.Fatalf("writer after commit sees size %d, want 512", n)
 	}
-	if _, _, err := (pageVFS{}).Open(name+"-journal", vfs.OPEN_MAIN_JOURNAL); !errors.Is(err, sqlite3.CANTOPEN) {
-		t.Fatalf("journal: %v, want CANTOPEN", err)
+	lock(b, vfs.LOCK_RESERVED, sqlite3.BUSY_SNAPSHOT)
+	b.Unlock(vfs.LOCK_NONE)
+	lock(b, vfs.LOCK_SHARED, nil)
+	got := make([]byte, 512)
+	if n, err := b.ReadAt(got, 0); n != 512 || err != nil || got[0] != 7 {
+		t.Fatalf("new snapshot read = %d %v %d", n, err, got[0])
+	}
+	lock(b, vfs.LOCK_RESERVED, nil)
+	if ok, _ := a.CheckReservedLock(); !ok {
+		t.Fatal("CheckReservedLock missed b")
 	}
 }
 

@@ -90,7 +90,7 @@ func (c *ControlPlane) live(db, branch string) (ids.TenantID, ids.TimelineID, er
 }
 
 func (c *ControlPlane) CreateDatabase(ctx context.Context, name string) (Database, string, error) {
-	if err := validName(name); err != nil {
+	if err := validDatabaseName(name); err != nil {
 		return Database{}, "", err
 	}
 	c.mu.Lock()

@@ -130,6 +130,18 @@ func (s *state) resolve(db, branch string) (ids.TenantID, ids.TimelineID, Branch
 	return tenant, tl, b, nil
 }
 
+// reservedNames can't name a database: its hostname <name>.<domain> usually
+// has a DNS record of its own, which wins over the wildcard.
+var reservedNames = map[string]bool{"www": true, "mail": true, "api": true, "admin": true, "app": true,
+	"ftp": true, "smtp": true, "imap": true, "ns1": true, "ns2": true, "status": true}
+
+func validDatabaseName(name string) error {
+	if reservedNames[name] {
+		return fmt.Errorf("%w: %q is reserved, its hostname is usually taken by other DNS records", ErrBadName, name)
+	}
+	return validName(name)
+}
+
 func validName(name string) error {
 	bad := len(name) == 0 || len(name) > maxNameLen ||
 		strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") || strings.Contains(name, "--")

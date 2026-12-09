@@ -108,8 +108,21 @@ func (r *Reader) firstPage() ([]byte, error) {
 	if err := checkHeader(data); err != nil {
 		return nil, err
 	}
-	r.loaded, r.first = true, data
-	return data, nil
+	r.loaded, r.first = true, rollbackHeader(data)
+	return r.first, nil
+}
+
+// rollbackHeader undoes the WAL file format a client could once set with
+// PRAGMA journal_mode = WAL: naon has no WAL file, so SQLite could no longer
+// open the database. It is applied on every read of page 1, so a branch
+// marked that way opens again, now and at any past LSN.
+func rollbackHeader(page []byte) []byte {
+	if page[18] == 1 && page[19] == 1 {
+		return page
+	}
+	page = bytes.Clone(page)
+	page[18], page[19] = 1, 1
+	return page
 }
 
 func checkHeader(page []byte) error {

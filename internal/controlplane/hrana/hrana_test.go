@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ncruces/go-sqlite3"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
@@ -278,20 +281,23 @@ func TestTransactionAcrossRequests(t *testing.T) {
 		t.Fatalf("old baton reused: %+v", r)
 	}
 
-	blocked := make(chan reply, 1)
-	go func() { blocked <- f.send(t, host, nil, nil, exec("SELECT count(*) FROM t"), closeReq()) }()
-	select {
-	case r := <-blocked:
-		t.Fatalf("other stream ran while a transaction held the branch: %+v", r)
-	case <-time.After(100 * time.Millisecond):
+	// another stream reads beside the open transaction, and sees only what
+	// is committed
+	start := time.Now()
+	other := f.send(t, host, nil, nil, exec("SELECT count(*) FROM t"), closeReq())
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("other stream waited %s for the open transaction", took)
+	}
+	if n, _ := stmtResult(t, other.Results[0]).Rows[0][0].Go(); n != int64(0) {
+		t.Fatalf("other stream saw %v rows, want 0 (the insert is uncommitted)", n)
 	}
 
 	r = f.send(t, host, &second, nil, exec("COMMIT"), closeReq())
 	if r.Baton != nil || r.Results[0].Type != "ok" {
 		t.Fatalf("COMMIT = %+v", r)
 	}
-	if n, _ := stmtResult(t, (<-blocked).Results[0]).Rows[0][0].Go(); n != int64(1) {
-		t.Fatalf("waiting reader saw %v rows, want 1", n)
+	if n := f.count(t, host); n != 1 {
+		t.Fatalf("after COMMIT: %d rows, want 1", n)
 	}
 	if f.server.Streams() != 0 {
 		t.Fatalf("%d streams left", f.server.Streams())
@@ -552,5 +558,110 @@ func TestReadAtTime(t *testing.T) {
 	}
 	if c.at != r.Lsn || c.atTime != "" {
 		t.Fatalf("client did not pin the resolved LSN: at %q atTime %q", c.at, c.atTime)
+	}
+}
+
+func TestReadOnlyBatch(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), closeReq())
+	step := func(i int) *int { return &i }
+	readBatch := func(sql string) StreamRequest {
+		return StreamRequest{Type: "batch", Batch: &Batch{Steps: []BatchStep{
+			{Stmt: Stmt{SQL: str("BEGIN TRANSACTION READONLY")}},
+			{Condition: &BatchCond{Type: "ok", Step: step(0)}, Stmt: Stmt{SQL: str(sql)}},
+			{Condition: &BatchCond{Type: "ok", Step: step(1)}, Stmt: Stmt{SQL: str("COMMIT")}},
+			{Condition: &BatchCond{Type: "not", Cond: &BatchCond{Type: "ok", Step: step(2)}}, Stmt: Stmt{SQL: str("ROLLBACK")}},
+		}}}
+	}
+	r := f.send(t, host, nil, nil, readBatch("INSERT INTO t VALUES (1)"), exec("INSERT INTO t VALUES (2)"), closeReq())
+	var br BatchResult
+	if err := json.Unmarshal(r.Results[0].Response.Result, &br); err != nil {
+		t.Fatal(err)
+	}
+	if br.StepErrors[1] == nil || br.StepErrors[1].Code != "SQLITE_READONLY" {
+		t.Fatalf("write in a read batch: %+v, want SQLITE_READONLY", br.StepErrors[1])
+	}
+	if r.Results[1].Type != "ok" {
+		t.Fatalf("write after the read batch, same request: %+v", r.Results[1])
+	}
+	r = f.send(t, host, nil, nil, readBatch("SELECT count(*) FROM t"), exec("INSERT INTO t VALUES (3)"), closeReq())
+	if r.Results[0].Type != "ok" || r.Results[1].Type != "ok" {
+		t.Fatalf("read batch then write: %+v", r.Results)
+	}
+	if n := f.count(t, host); n != 2 {
+		t.Fatalf("rows = %d, want 2 (only the writes outside the read batch)", n)
+	}
+	r = f.send(t, host, nil, nil, exec("PRAGMA journal_mode = WAL"), closeReq())
+	if r.Results[0].Type != "error" || r.Results[0].Error.Code != "SQLITE_AUTH" {
+		t.Fatalf("journal_mode = WAL: %+v, want SQLITE_AUTH", r.Results[0])
+	}
+}
+
+func TestPooledConnectionsDontLeak(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	value := func(req StreamRequest) any {
+		r := f.send(t, host, nil, nil, req, closeReq())
+		if r.Results[0].Type != "ok" {
+			t.Fatalf("%+v", r.Results[0])
+		}
+		v, _ := stmtResult(t, r.Results[0]).Rows[0][0].Go()
+		return v
+	}
+	def := value(exec("PRAGMA foreign_keys"))
+	flip := map[any]string{int64(0): "ON", int64(1): "OFF"}[def]
+	for range 3 {
+		f.send(t, host, nil, nil, exec("PRAGMA foreign_keys = "+flip), exec("CREATE TEMP TABLE scratch(a)"), closeReq())
+		if v := value(exec("PRAGMA foreign_keys")); v != def {
+			t.Fatalf("foreign_keys leaked to the next request: %v, default %v", v, def)
+		}
+		f.send(t, host, nil, nil, exec("PRAGMA foreign_keys = "+flip), closeReq())
+		if v := value(exec("PRAGMA foreign_keys")); v != def {
+			t.Fatalf("foreign_keys leaked through a reused connection: %v, default %v", v, def)
+		}
+		if v := value(exec("SELECT count(*) FROM temp.sqlite_master")); v != int64(0) {
+			t.Fatalf("temp table leaked to the next request: %v objects", v)
+		}
+	}
+}
+
+func TestAbandonedTransactionBlocksNoReader(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	host := "demo.localhost"
+	f.send(t, host, nil, nil, exec("CREATE TABLE t(x)"), closeReq())
+	r := f.send(t, host, nil, nil, exec("BEGIN IMMEDIATE"), exec("INSERT INTO t VALUES (1)"))
+	if r.Baton == nil {
+		t.Fatalf("BEGIN = %+v", r)
+	}
+	// the client vanishes with its transaction open
+	start := time.Now()
+	if n := f.count(t, host); n != 0 {
+		t.Fatalf("reader saw %d rows of an uncommitted transaction", n)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("reader waited %s behind an abandoned transaction", took)
+	}
+}
+
+func TestNotFoundCode(t *testing.T) {
+	f := newFixture(t, DefaultConfig())
+	for _, host := range []string{"nosuch.localhost", "nobranch--demo.localhost"} {
+		r := f.send(t, host, nil, nil, exec("SELECT 1"), closeReq())
+		if r.Status != http.StatusNotFound || r.Code != "NAMESPACE_NOT_FOUND" {
+			t.Fatalf("%s: %d %q %q, want 404 NAMESPACE_NOT_FOUND", host, r.Status, r.Code, r.Message)
+		}
+	}
+}
+
+func TestErrorCodes(t *testing.T) {
+	for err, want := range map[error]string{
+		sqlite3.CANTOPEN:                        "SQLITE_CANTOPEN",
+		sqlite3.READONLY_DBMOVED:                "SQLITE_READONLY",
+		fmt.Errorf("wrapped: %w", sqlite3.BUSY): "SQLITE_BUSY",
+	} {
+		if got := errorOf(err).Code; got != want {
+			t.Errorf("errorOf(%v).Code = %q, want %q", err, got, want)
+		}
 	}
 }
