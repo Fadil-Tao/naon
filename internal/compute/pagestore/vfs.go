@@ -88,8 +88,8 @@ func (f *file) Lock(lock vfs.LockLevel) error {
 		f.snap = s.ver
 		s.pins[f.snap]++
 	case f.level < vfs.LOCK_RESERVED:
-		if s.writer != nil {
-			return sqlite3.BUSY // another writer; the busy handler waits
+		if !s.awaitWriter(f) {
+			return sqlite3.BUSY
 		}
 		if f.snap != s.ver {
 			// f read an older version: writing on top of it would lose the
@@ -113,6 +113,7 @@ func (f *file) Unlock(lock vfs.LockLevel) error {
 	}
 	if s.writer == f && lock < vfs.LOCK_RESERVED {
 		s.writer = nil
+		s.writerFree.Broadcast()
 		clear(s.dirty)
 		s.size = s.committedSize
 		if lock == vfs.LOCK_SHARED && f.snap != s.ver {

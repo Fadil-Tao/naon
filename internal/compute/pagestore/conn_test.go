@@ -35,10 +35,11 @@ func TestClientPragmas(t *testing.T) {
 		"PRAGMA locking_mode = EXCLUSIVE", "PRAGMA cache_size = -2000000", "PRAGMA mmap_size = 1073741824",
 		"PRAGMA writable_schema = ON", "PRAGMA page_size = 1024", "PRAGMA query_only = ON",
 		"PRAGMA synchronous = OFF", "PRAGMA temp_store = MEMORY", "PRAGMA busy_timeout = 1",
-		"PRAGMA schema_version = 99", "ATTACH DATABASE ':memory:' AS m", "DETACH DATABASE main",
+		"PRAGMA schema_version = 99", "ATTACH DATABASE ':memory:' AS m", "ATTACH DATABASE '/tmp/naon.db' AS f",
+		"ATTACH DATABASE 'file:x?mode=memory' AS u", "VACUUM INTO '/tmp/naon-copy.db'",
 	} {
-		if _, err := db.Exec(q); err == nil || !strings.Contains(err.Error(), "not authorized") {
-			t.Errorf("%s: %v, want not authorized", q, err)
+		if _, err := db.Exec(q); err == nil || !strings.Contains(err.Error(), "authoriz") {
+			t.Errorf("%s: %v, want an authorization error", q, err)
 		}
 	}
 	for _, q := range []string{
@@ -96,11 +97,48 @@ func TestInternalAndReset(t *testing.T) {
 		t.Fatalf("after ResetConn: query_only %d foreign_keys %d (want %d) recursive_triggers %d",
 			get("query_only"), get("foreign_keys"), fk, get("recursive_triggers"))
 	}
-	if err := c.Exec("CREATE TEMP TABLE scratch(a)"); err != nil {
+	if err := c.Exec("ATTACH DATABASE '' AS scratchdb"); err != nil {
+		t.Fatalf("attach a temporary database: %v", err)
+	}
+	if ResetConn(c) {
+		t.Fatal("ResetConn kept a connection with an attached database")
+	}
+	if err := c.Exec("DETACH DATABASE scratchdb; CREATE TEMP TABLE scratch(a)"); err != nil {
 		t.Fatal(err)
 	}
 	if ResetConn(c) {
 		t.Fatal("ResetConn kept a connection with temp tables")
+	}
+}
+
+func TestVacuum(t *testing.T) {
+	const start = lsn.Lsn(0x100)
+	wal := newFakeWAL(start)
+	db := openDB(t, t.Name(), wal, newFake(), start)
+	exec(t, db, "CREATE TABLE t(x, pad)", "INSERT INTO t SELECT value, randomblob(2000) FROM generate_series(1, 500)",
+		"DELETE FROM t WHERE x % 2 = 0")
+	r := conn(t, db)
+	run(t, r, "BEGIN")
+	before := count(t, r)
+	exec(t, db, "VACUUM")
+	if n := count(t, r); n != before {
+		t.Fatalf("reader's snapshot changed during VACUUM: %d rows, was %d", n, before)
+	}
+	run(t, r, "COMMIT")
+	if got := ints(t, db, "SELECT count(*) FROM t UNION ALL SELECT sum(x) FROM t"); !slices.Equal(got, []int{250, 62500}) {
+		t.Fatalf("after VACUUM: %v", got)
+	}
+	var check string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity_check = %q, %v", check, err)
+	}
+	end := db.CommitLsn()
+	db.Close()
+	tl := newTimeline(t, start)
+	ingest(t, tl, wal, start)
+	replayed := openDB(t, t.Name()+"-replayed", newFakeWAL(end), timelinePages{tl}, end)
+	if got := ints(t, replayed, "SELECT count(*) FROM t"); !slices.Equal(got, []int{250}) {
+		t.Fatalf("replayed after VACUUM: %v", got)
 	}
 }
 

@@ -54,6 +54,8 @@ type storage struct {
 	pins          map[uint64]int           // versions pinned by readers
 	multi         map[uint32]bool          // pages holding more than one version
 	writer        *file                    // holds RESERVED or more
+	writerFree    *sync.Cond               // signalled when writer becomes nil
+	writerWait    time.Duration            // how long a connection waits to become the writer
 	size          int64                    // the writer's file size
 	dirty         map[uint32][]byte        // the writer's uncommitted pages
 	commitLsn     lsn.Lsn
@@ -80,7 +82,7 @@ func newStorage(wal WAL, reader *Reader, start lsn.Lsn) (*storage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &storage{
+	s := &storage{
 		wal:           wal,
 		reader:        reader,
 		pageSize:      int64(pageSize),
@@ -93,7 +95,30 @@ func newStorage(wal WAL, reader *Reader, start lsn.Lsn) (*storage, error) {
 		multi:         make(map[uint32]bool),
 		dirty:         make(map[uint32][]byte),
 		commitLsn:     start,
-	}, nil
+	}
+	s.writerFree = sync.NewCond(&s.mu)
+	s.writerWait = BusyTimeout
+	return s, nil
+}
+
+// awaitWriter waits, with s.mu held, until no other connection is the
+// writer, for up to s.writerWait. Waiting here hands the lock over the moment
+// it is free; SQLite's own busy handler would poll with growing sleeps.
+func (s *storage) awaitWriter(f *file) bool {
+	if s.writer == nil || s.writer == f {
+		return true
+	}
+	deadline := time.Now().Add(s.writerWait)
+	for s.writer != nil && s.writer != f {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		t := time.AfterFunc(left, s.writerFree.Broadcast)
+		s.writerFree.Wait()
+		t.Stop()
+	}
+	return true
 }
 
 func (s *storage) lsn() lsn.Lsn {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/vfs"
@@ -188,6 +189,7 @@ func TestStorageNearbyChangesMerge(t *testing.T) {
 
 func TestVFSLocks(t *testing.T) {
 	s := newTestStorage(t, newFakeWAL(0x100))
+	s.writerWait = 50 * time.Millisecond
 	name := t.Name()
 	registryMu.Lock()
 	registry[name] = s
@@ -459,5 +461,41 @@ func TestStorageMissingCommittedPage(t *testing.T) {
 	s := newTestStorage(t, newFakeWAL(0x100), header(512, 3), filled(512, 2))
 	if _, err := s.readAt(make([]byte, 512), 1024); !errors.Is(err, ErrMissing) {
 		t.Fatalf("read page 3: %v, want ErrMissing", err)
+	}
+}
+
+func TestWriterHandoverIsImmediate(t *testing.T) {
+	s := newTestStorage(t, newFakeWAL(0x100))
+	name := t.Name()
+	registryMu.Lock()
+	registry[name] = s
+	registryMu.Unlock()
+	t.Cleanup(func() { unregister(name) })
+	open := func() *file {
+		f, _, err := pageVFS{}.Open(name, vfs.OPEN_MAIN_DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f.(*file)
+	}
+	a, b := open(), open()
+	a.Lock(vfs.LOCK_SHARED)
+	a.Lock(vfs.LOCK_RESERVED)
+	b.Lock(vfs.LOCK_SHARED)
+	got := make(chan error, 1)
+	go func() { got <- b.Lock(vfs.LOCK_RESERVED) }()
+	select {
+	case err := <-got:
+		t.Fatalf("b became the writer while a held it: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	released := time.Now()
+	a.Unlock(vfs.LOCK_NONE)
+	if err := <-got; err != nil {
+		t.Fatalf("b after a released: %v", err)
+	}
+	if took := time.Since(released); took > 20*time.Millisecond {
+		t.Fatalf("handover took %s, want immediate", took)
 	}
 }

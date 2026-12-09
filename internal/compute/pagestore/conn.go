@@ -105,8 +105,8 @@ func Internal(c *sqlite3.Conn, f func() error) error {
 
 // ResetConn puts per-connection settings back to their defaults before a
 // pooled connection serves another client. It reports false when the
-// connection holds state a reset can't clear (temp tables), so the caller
-// discards it.
+// connection holds state a reset can't clear (temp tables, an attached
+// temporary database), so the caller discards it.
 func ResetConn(c *sqlite3.Conn) bool {
 	v, ok := states.Load(c)
 	if !ok {
@@ -116,7 +116,7 @@ func ResetConn(c *sqlite3.Conn) bool {
 	if err := Internal(c, func() error { return c.Exec(reset) }); err != nil {
 		return false
 	}
-	stmt, _, err := c.Prepare("SELECT count(*) FROM temp.sqlite_master")
+	stmt, _, err := c.Prepare("SELECT (SELECT count(*) FROM temp.sqlite_master) + (SELECT count(*) FROM pragma_database_list WHERE name NOT IN ('main', 'temp'))")
 	if err != nil {
 		return false
 	}
@@ -126,7 +126,12 @@ func ResetConn(c *sqlite3.Conn) bool {
 
 func (st *connState) authorize(action sqlite3.AuthorizerActionCode, name3rd, name4th, schema, inner string) sqlite3.AuthorizerReturnCode {
 	switch action {
-	case sqlite3.AUTH_ATTACH, sqlite3.AUTH_DETACH:
+	case sqlite3.AUTH_ATTACH:
+		// An empty filename is a private temporary database: VACUUM uses
+		// one. Any other filename reaches outside this database.
+		if name3rd == "" {
+			return sqlite3.AUTH_OK
+		}
 		return sqlite3.AUTH_DENY
 	case sqlite3.AUTH_PRAGMA:
 		name := strings.ToLower(name3rd)
