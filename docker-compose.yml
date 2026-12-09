@@ -1,4 +1,11 @@
+x-always: &always
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
 x-naon: &naon
+  <<: *always
   image: naon:dev
   build: .
 
@@ -12,6 +19,7 @@ x-safekeeper: &safekeeper
 
 services:
   s3:
+    <<: *always
     image: chrislusf/seaweedfs:4.56
     command: [mini, -dir=/data, -bucket=naon, -webdav=false, -admin.ui=false,
               -admin.allowInsecureBind=false, -s3.port.iceberg=0, -s3.port.lance=0,
@@ -47,8 +55,6 @@ services:
     configs:
       - source: pageserver-toml
         target: /data/pageserver.toml
-    ports:
-      - "9898:9898"
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "9898"]
       interval: 1s
@@ -65,7 +71,7 @@ services:
       - source: controlplane-toml
         target: /data/controlplane.toml
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "8080"]
       interval: 1s
@@ -77,6 +83,7 @@ services:
       pageserver: { condition: service_healthy }
 
   dns:
+    <<: *always
     image: coredns/coredns:1.11.3
     command: ["-conf", "/Corefile"]
     configs:
@@ -119,7 +126,7 @@ configs:
   controlplane-toml:
     content: |
       listen_http_addr = "0.0.0.0:8080"
-      hrana_domains = ["localhost", "naon.internal"]
+      hrana_domains = ["localhost", "naon.internal", "${NAON_DOMAIN:-localhost}"]
       pageserver = { addr = "pageserver:64000", http = "http://pageserver:9898" }
       safekeepers = [
         { addr = "sk1:5454", http = "http://sk1:7676" },
@@ -130,11 +137,10 @@ configs:
     content: |
       listen_pg_addr   = "0.0.0.0:64000"
       listen_http_addr = "0.0.0.0:9898"
-      # demo-sized: flush layers early so `naon db gc` has something to remove
-      checkpoint_distance = 1048576
-      checkpoint_timeout  = "30s"
-      gc_horizon          = 1048576
-      gc_retention        = "10m"
+      checkpoint_distance = 16777216
+      checkpoint_timeout  = "1m"
+      # how far back time travel and branching reach
+      gc_retention        = "${NAON_GC_RETENTION:-24h}"
       remote_storage = { endpoint = "s3:8333", bucket_name = "naon", bucket_region = "us-east-1" }
       safekeepers = [
         { addr = "sk1:5454", http = "http://sk1:7676" },
