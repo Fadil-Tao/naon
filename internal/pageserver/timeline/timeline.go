@@ -217,7 +217,10 @@ func (t *Timeline) BackgroundErr() error {
 	return nil
 }
 
-func (t *Timeline) setBackgroundErr(err error) { t.bgErr.Store(&err) }
+func (t *Timeline) setBackgroundErr(err error) {
+	backgroundErrors.Inc()
+	t.bgErr.Store(&err)
+}
 
 func (t *Timeline) WaitLsn(ctx context.Context, target lsn.Lsn) error {
 	return t.lastRecord.Wait(ctx, target)

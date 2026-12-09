@@ -93,6 +93,44 @@ services:
       default:
         ipv4_address: 172.29.53.53
 
+  # Metrics and dashboards: docker compose --profile monitoring up -d
+  # Grafana at http://localhost:3000 (user admin, NAON_GRAFANA_PASSWORD).
+  prometheus:
+    <<: *always
+    image: prom/prometheus:v3.16.0
+    profiles: ["monitoring"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus",
+              "--storage.tsdb.retention.time=15d"]
+    configs:
+      - source: prometheus-yml
+        target: /etc/prometheus/prometheus.yml
+    volumes:
+      - prometheus-data:/prometheus
+
+  grafana:
+    <<: *always
+    image: grafana/grafana-oss:13.0.2
+    profiles: ["monitoring"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${NAON_GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/naon-overview.json
+    configs:
+      - source: grafana-datasource
+        target: /etc/grafana/provisioning/datasources/naon.yml
+      - source: grafana-dashboards
+        target: /etc/grafana/provisioning/dashboards/naon.yml
+      - source: grafana-naon-overview
+        target: /etc/grafana/dashboards/naon-overview.json
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
   e2e:
     image: node:22-slim
     profiles: ["e2e"]
@@ -126,6 +164,7 @@ configs:
   controlplane-toml:
     content: |
       listen_http_addr = "0.0.0.0:8080"
+      listen_metrics_addr = "0.0.0.0:9091"
       hrana_domains = ["localhost", "naon.internal", "${NAON_DOMAIN:-localhost}"]
       pageserver = { addr = "pageserver:64000", http = "http://pageserver:9898" }
       safekeepers = [
@@ -148,7 +187,39 @@ configs:
         { addr = "sk3:5454", http = "http://sk3:7676" },
       ]
 
+  prometheus-yml:
+    content: |
+      global:
+        scrape_interval: 15s
+      scrape_configs:
+        - job_name: controlplane
+          static_configs: [{ targets: ["controlplane:9091"] }]
+        - job_name: pageserver
+          static_configs: [{ targets: ["pageserver:9898"] }]
+        - job_name: safekeeper
+          static_configs: [{ targets: ["sk1:7676", "sk2:7676", "sk3:7676"] }]
+  grafana-datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          uid: prometheus
+          type: prometheus
+          url: http://prometheus:9090
+          isDefault: true
+  grafana-dashboards:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: naon
+          type: file
+          options: { path: /etc/grafana/dashboards }
+  grafana-naon-overview:
+    file: ./deploy/grafana/naon-overview.json
+
 volumes:
+  prometheus-data:
+  grafana-data:
   s3-data:
   sk1-data:
   sk2-data:

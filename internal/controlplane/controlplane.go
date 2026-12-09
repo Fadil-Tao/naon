@@ -62,6 +62,18 @@ func Open(dir string, cfg Config) (*ControlPlane, error) {
 
 func (c *ControlPlane) Config() Config { return c.cfg }
 
+// Known reports whether db exists, and whether branch exists in it.
+func (c *ControlPlane) Known(db, branch string) (knownDB, knownBranch bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.state.Databases[db]
+	if !ok {
+		return false, false
+	}
+	_, ok = d.Branches[branch]
+	return true, ok
+}
+
 func (c *ControlPlane) Databases() map[string]Database {
 	c.mu.Lock()
 	defer c.mu.Unlock()

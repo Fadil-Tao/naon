@@ -62,6 +62,7 @@ func (t *Timeline) uploadLoop() {
 			if t.bgCtx.Err() != nil || errors.Is(err, errSimulatedCrash) {
 				return
 			}
+			uploadErrors.Inc()
 			t.setBackgroundErr(err)
 			select {
 			case <-t.stopCh:

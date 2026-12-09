@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"errors"
+	"maps"
 	"sync"
 )
 
@@ -38,6 +39,13 @@ func (c *Computes) Writer(db, branch string) (*Session, error) {
 	}
 	c.sessions[key] = s
 	return s, nil
+}
+
+// snapshot is the open computes, by "db/branch".
+func (c *Computes) snapshot() map[string]*Session {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.sessions)
 }
 
 func (c *Computes) Drop(db, branch string) {

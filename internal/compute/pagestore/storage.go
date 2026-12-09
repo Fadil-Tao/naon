@@ -61,6 +61,17 @@ type storage struct {
 	commitLsn     lsn.Lsn
 	txnID         uint64
 	broken        error
+	obs           Observer
+}
+
+// Observer receives what the compute does, for metrics. Its functions run
+// with the storage locked and must be quick; nil ones are skipped.
+type Observer struct {
+	// Commit reports a transaction that reached the safekeepers: its WAL
+	// bytes and how long writing them took.
+	Commit func(walBytes int64, took time.Duration)
+	// WriterWait reports how long a connection waited for another writer.
+	WriterWait func(took time.Duration)
 }
 
 type pageVersion struct {
@@ -108,7 +119,11 @@ func (s *storage) awaitWriter(f *file) bool {
 	if s.writer == nil || s.writer == f {
 		return true
 	}
-	deadline := time.Now().Add(s.writerWait)
+	start := time.Now()
+	if s.obs.WriterWait != nil {
+		defer func() { s.obs.WriterWait(time.Since(start)) }()
+	}
+	deadline := start.Add(s.writerWait)
 	for s.writer != nil && s.writer != f {
 		left := time.Until(deadline)
 		if left <= 0 {
@@ -262,10 +277,14 @@ func (s *storage) sync() error {
 		return err
 	}
 	if len(tx.Images)+len(tx.Patches) > 0 {
+		start := time.Now()
 		end, err := s.writeTxn(tx)
 		if err != nil {
 			s.broken = fmt.Errorf("%w: %w", ErrBroken, err)
 			return s.broken
+		}
+		if s.obs.Commit != nil {
+			s.obs.Commit(int64(end-s.commitLsn), time.Since(start))
 		}
 		s.commitLsn = end
 	}
@@ -318,6 +337,23 @@ func (s *storage) prune() {
 		}
 	}
 	s.sizes = s.sizes[keep:]
+}
+
+// cacheBytes is the memory held by committed page versions and pages read
+// from the pageserver.
+func (s *storage) cacheBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for _, vs := range s.versions {
+		for _, v := range vs {
+			n += int64(len(v.data))
+		}
+	}
+	for _, data := range s.base {
+		n += int64(len(data))
+	}
+	return n
 }
 
 func (s *storage) unpin(v uint64) {

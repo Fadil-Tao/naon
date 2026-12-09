@@ -99,12 +99,14 @@ func (s *Server) Wrap(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "text/plain")
 			fmt.Fprintln(w, "naon: hrana over http v2")
 		case r.URL.Path == "/v2/pipeline" && r.Method == http.MethodPost:
-			if !s.cp.CanQuery(db, controlplane.Bearer(r)) {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				fail(w, http.StatusUnauthorized, protoError("UNAUTHORIZED", "missing or wrong token for database %s", db))
-				return
-			}
-			s.pipeline(w, r, db, branch)
+			s.observe(db, branch, w, func(w http.ResponseWriter) {
+				if !s.cp.CanQuery(db, controlplane.Bearer(r)) {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					fail(w, http.StatusUnauthorized, protoError("UNAUTHORIZED", "missing or wrong token for database %s", db))
+					return
+				}
+				s.pipeline(w, r, db, branch)
+			})
 		default:
 			fail(w, http.StatusNotFound, protoError("NOT_FOUND", "%s %s is not served here", r.Method, r.URL.Path))
 		}
@@ -171,6 +173,7 @@ func (s *Server) pipeline(w http.ResponseWriter, r *http.Request, db, branch str
 	}
 
 	results, closing, auto, err := run(ctx, st.conn, st.sqls, req.Requests)
+	countErrors(db, results)
 	if err != nil {
 		st.broken = true
 	}
@@ -240,6 +243,7 @@ func (s *Server) readAt(w http.ResponseWriter, r *http.Request, db, branch, at, 
 	}
 	defer conn.Close()
 	results, _, _, err := run(r.Context(), conn, map[int32]string{}, req.Requests)
+	countErrors(db, results)
 	if err != nil && results == nil {
 		fail(w, http.StatusServiceUnavailable, &Error{Message: err.Error()})
 		return
@@ -365,6 +369,20 @@ func (s *Server) Streams() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.streams)
+}
+
+// OpenTransactions counts streams that hold a transaction open between
+// requests.
+func (s *Server) OpenTransactions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, st := range s.streams {
+		if st.conn != nil {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) Close() {

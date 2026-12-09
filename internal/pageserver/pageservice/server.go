@@ -9,8 +9,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/lsn"
+	"github.com/Fadil-Tao/naon/internal/metrics"
 	"github.com/Fadil-Tao/naon/internal/pageserver/key"
 	"github.com/Fadil-Tao/naon/internal/pageserver/timeline"
 	"github.com/Fadil-Tao/naon/internal/pageserver/waldecode"
@@ -144,7 +148,12 @@ func (s *Server) handle(conn net.Conn) {
 	}
 }
 
+var getPageSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+	Name: "naon_ps_getpage_seconds", Help: "Time to serve a page read, including waiting for the WAL to arrive.", Buckets: metrics.Seconds,
+})
+
 func (s *Server) getPage(tl Reader, m GetPage) Message {
+	defer prometheus.NewTimer(getPageSeconds).ObserveDuration()
 	ctx, cancel := context.WithTimeout(s.ctx, s.waitTimeout)
 	defer cancel()
 	page, err := tl.Get(ctx, waldecode.PageKey(m.Page), m.Lsn)

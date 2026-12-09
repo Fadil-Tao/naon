@@ -26,11 +26,12 @@ const (
 var sessionSeq atomic.Uint64
 
 type Session struct {
-	DB       *sql.DB
-	ReadOnly bool
-	lsn      func() lsn.Lsn
-	err      func() error
-	closers  []func() error
+	DB         *sql.DB
+	ReadOnly   bool
+	lsn        func() lsn.Lsn
+	err        func() error
+	cacheBytes func() int64
+	closers    []func() error
 }
 
 func (s *Session) Lsn() lsn.Lsn { return s.lsn() }
@@ -87,8 +88,9 @@ func (c *ControlPlane) OpenWriter(db, branch string) (*Session, error) {
 		s.Close()
 		return nil, err
 	}
+	d.SetObserver(observer(db, branch))
 	s.closers = append(s.closers, d.Close)
-	s.DB, s.lsn, s.err = d.DB, d.CommitLsn, d.Err
+	s.DB, s.lsn, s.err, s.cacheBytes = d.DB, d.CommitLsn, d.Err, d.CacheBytes
 	return s, nil
 }
 

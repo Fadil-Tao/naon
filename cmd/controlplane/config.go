@@ -13,15 +13,16 @@ import (
 const configFileName = "controlplane.toml"
 
 type Config struct {
-	ListenHTTPAddr   string                 `toml:"listen_http_addr"`
-	ShutdownTimeout  time.Duration          `toml:"shutdown_timeout"`
-	SegmentSize      uint64                 `toml:"segment_size"`
-	AdminToken       string                 `toml:"admin_token"`
-	HranaDomains     []string               `toml:"hrana_domains"`
-	HranaTxTimeout   time.Duration          `toml:"hrana_tx_timeout"`
-	HranaIdleTimeout time.Duration          `toml:"hrana_idle_timeout"`
-	Pageserver       controlplane.Service   `toml:"pageserver"`
-	Safekeepers      []controlplane.Service `toml:"safekeepers"`
+	ListenHTTPAddr    string                 `toml:"listen_http_addr"`
+	ListenMetricsAddr string                 `toml:"listen_metrics_addr"`
+	ShutdownTimeout   time.Duration          `toml:"shutdown_timeout"`
+	SegmentSize       uint64                 `toml:"segment_size"`
+	AdminToken        string                 `toml:"admin_token"`
+	HranaDomains      []string               `toml:"hrana_domains"`
+	HranaTxTimeout    time.Duration          `toml:"hrana_tx_timeout"`
+	HranaIdleTimeout  time.Duration          `toml:"hrana_idle_timeout"`
+	Pageserver        controlplane.Service   `toml:"pageserver"`
+	Safekeepers       []controlplane.Service `toml:"safekeepers"`
 }
 
 func defaultConfig() Config {

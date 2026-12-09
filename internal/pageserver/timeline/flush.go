@@ -141,6 +141,7 @@ func (t *Timeline) flushLoop() {
 			if idle {
 				break
 			}
+			flushes.Inc()
 		}
 	}
 }

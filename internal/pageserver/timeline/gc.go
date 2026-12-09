@@ -114,6 +114,7 @@ func (t *Timeline) GC(ctx context.Context, horizon uint64) (GCResult, error) {
 	default:
 	}
 
+	gcRuns.Inc()
 	cutoff := t.cutoffFor(horizon)
 	if t.cfg.GCRetention > 0 && t.dependencies.RetentionLsn != nil {
 		now := time.Now
@@ -191,6 +192,7 @@ func (t *Timeline) GC(ctx context.Context, horizon uint64) (GCResult, error) {
 		return GCResult{}, err
 	}
 	t.queueRemoteDeletes(plan)
+	gcRemoved.Add(float64(len(plan)))
 	return GCResult{Cutoff: cutoff, Removed: plan}, nil
 }
 

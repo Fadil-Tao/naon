@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/Fadil-Tao/naon/internal/metrics"
 	"github.com/Fadil-Tao/naon/internal/safekeeper/httpapi"
 	"github.com/Fadil-Tao/naon/internal/safekeeper/server"
 )
@@ -44,7 +47,13 @@ func run(dir, listen, httpAddr string, every time.Duration) error {
 		return err
 	}
 	srv := server.New(dir, every)
-	hs := &http.Server{Handler: httpapi.Handler(srv)}
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "naon_sk_timelines", Help: "Timelines this safekeeper holds."},
+		func() float64 { return float64(srv.Timelines()) }))
+	metrics.RegisterDiskFree(dir)
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler())
+	mux.Handle("/", httpapi.Handler(srv))
+	hs := &http.Server{Handler: mux}
 	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
 	go func() { errc <- hs.Serve(hln) }()

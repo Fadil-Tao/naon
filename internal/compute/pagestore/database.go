@@ -59,6 +59,17 @@ func (d *Database) CommitLsn() lsn.Lsn { return d.storage.lsn() }
 
 func (d *Database) Err() error { return d.storage.err() }
 
+// SetObserver makes d report commits and writer waits to obs.
+func (d *Database) SetObserver(obs Observer) {
+	d.storage.mu.Lock()
+	defer d.storage.mu.Unlock()
+	d.storage.obs = obs
+}
+
+// CacheBytes is the memory d holds in page versions and pages read from the
+// pageserver.
+func (d *Database) CacheBytes() int64 { return d.storage.cacheBytes() }
+
 func (d *Database) Close() error {
 	err := d.DB.Close()
 	unregister(d.name)

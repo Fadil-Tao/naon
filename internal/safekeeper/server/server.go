@@ -155,6 +155,13 @@ type Status struct {
 	TermHistory         protocol.TermHistory
 }
 
+// Timelines counts the timelines this safekeeper holds.
+func (s *Server) Timelines() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.timelines)
+}
+
 func (s *Server) Status(tenant ids.TenantID, tl ids.TimelineID) (Status, error) {
 	t, err := s.lookup(key{tenant, tl})
 	if err != nil {

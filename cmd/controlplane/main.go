@@ -12,9 +12,12 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/hrana"
 	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
+	"github.com/Fadil-Tao/naon/internal/metrics"
 )
 
 func main() {
@@ -51,8 +54,19 @@ func main() {
 	computes := controlplane.NewComputes(cp)
 	hranaServer := hrana.New(cp, computes, cfg.hrana())
 	api := &http.Server{Handler: hranaServer.Wrap(httpapi.Handler(cp, computes))}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- api.Serve(ln) }()
+	if cfg.ListenMetricsAddr != "" {
+		prometheus.MustRegister(controlplane.NewCollector(cp, computes))
+		prometheus.MustRegister(hranaServer.Collectors()...)
+		metrics.RegisterDiskFree(*workdir)
+		mln, err := net.Listen("tcp", cfg.ListenMetricsAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go func() { errc <- http.Serve(mln, metrics.Handler()) }()
+		log.Printf("controlplane: metrics on %s", mln.Addr())
+	}
 	log.Printf("controlplane: http on %s, hrana on *.%v, workdir %s, pageserver %s, %d safekeepers",
 		ln.Addr(), cfg.HranaDomains, *workdir, cfg.Pageserver.Addr, len(cfg.Safekeepers))
 

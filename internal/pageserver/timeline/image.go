@@ -46,6 +46,7 @@ func (t *Timeline) CreateImageLayers(ctx context.Context) (int, error) {
 			return created, err
 		}
 		created++
+		imagesCreated.Inc()
 	}
 	return created, nil
 }

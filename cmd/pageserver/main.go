@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/Fadil-Tao/naon/internal/ids"
+	"github.com/Fadil-Tao/naon/internal/metrics"
 	"github.com/Fadil-Tao/naon/internal/pageserver/httpapi"
 	"github.com/Fadil-Tao/naon/internal/pageserver/pageservice"
 	"github.com/Fadil-Tao/naon/internal/pageserver/remote"
@@ -83,7 +86,12 @@ func main() {
 		}
 		return found, true
 	}, cfg.WaitLsnTimeout)
-	api := &http.Server{Handler: httpapi.Handler(manager)}
+	prometheus.MustRegister(manager.Collector())
+	metrics.RegisterDiskFree(*workdir)
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler())
+	mux.Handle("/", httpapi.Handler(manager))
+	api := &http.Server{Handler: mux}
 	errc := make(chan error, 2)
 	go func() { errc <- pages.Serve(pageListener) }()
 	go func() { errc <- api.Serve(httpListener) }()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/iox"
@@ -178,9 +179,12 @@ func (a *Acceptor) Append(m protocol.AppendRequest) (protocol.AppendResponse, er
 		if err := a.wal.Write(m.BeginLsn, m.Data); err != nil {
 			return protocol.AppendResponse{}, err
 		}
+		start := time.Now()
 		if err := a.wal.Sync(); err != nil {
 			return protocol.AppendResponse{}, err
 		}
+		fsyncSeconds.Observe(time.Since(start).Seconds())
+		appendedBytes.Add(float64(len(m.Data)))
 	}
 	if c := min(m.CommitLsn, a.wal.FlushLsn()); c > a.commit {
 		a.commit = c

@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/Fadil-Tao/naon/internal/controlplane"
 	"github.com/Fadil-Tao/naon/internal/controlplane/cptest"
 	"github.com/Fadil-Tao/naon/internal/controlplane/httpapi"
+	"github.com/Fadil-Tao/naon/internal/metrics"
 )
 
 type fixture struct {
@@ -662,6 +665,86 @@ func TestErrorCodes(t *testing.T) {
 	} {
 		if got := errorOf(err).Code; got != want {
 			t.Errorf("errorOf(%v).Code = %q, want %q", err, got, want)
+		}
+	}
+}
+
+func TestHranaMetrics(t *testing.T) {
+	f := newAuthFixture(t, DefaultConfig(), "admin")
+	host := "demo.localhost"
+	token, err := f.cp.RotateToken("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	ok := requests.WithLabelValues("demo", "main", "200")
+	denied := requests.WithLabelValues("demo", "main", "401")
+	unknownReqs := requests.WithLabelValues("(unknown)", "(unknown)", "401")
+	errs := stmtErrors.WithLabelValues("demo", "SQLITE_ERROR")
+	before := []float64{testutil.ToFloat64(ok), testutil.ToFloat64(denied), testutil.ToFloat64(unknownReqs), testutil.ToFloat64(errs)}
+	latency := metrics.SampleCount(requestSeconds.WithLabelValues("demo"))
+
+	f.send(t, host, nil, auth, exec("SELECT 1"), exec("SELEC oops"), closeReq())
+	f.send(t, host, nil, nil, exec("SELECT 1"), closeReq())
+	f.send(t, "random1234.localhost", nil, auth, exec("SELECT 1"), closeReq())
+
+	after := []float64{testutil.ToFloat64(ok), testutil.ToFloat64(denied), testutil.ToFloat64(unknownReqs), testutil.ToFloat64(errs)}
+	for i, name := range []string{"200", "401", "unknown db 401", "SQLITE_ERROR"} {
+		if after[i]-before[i] != 1 {
+			t.Errorf("%s went up by %v, want 1", name, after[i]-before[i])
+		}
+	}
+	if n := metrics.SampleCount(requestSeconds.WithLabelValues("demo")) - latency; n != 2 {
+		t.Errorf("latency samples for demo: %d, want 2", n)
+	}
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(requests)
+	families, _ := reg.Gather()
+	for _, fam := range families {
+		for _, m := range fam.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if strings.Contains(l.GetValue(), "random1234") {
+					t.Fatalf("an unknown hostname became a label: %v", l)
+				}
+			}
+		}
+	}
+
+	idle := f.send(t, host, nil, auth, exec("SELECT 1"))
+	if idle.Baton == nil || f.server.Streams() != 1 || f.server.OpenTransactions() != 0 {
+		t.Fatalf("idle stream: streams %d, open transactions %d, want 1 and 0", f.server.Streams(), f.server.OpenTransactions())
+	}
+	r := f.send(t, host, nil, auth, exec("BEGIN"), exec("SELECT 1"))
+	if f.server.OpenTransactions() != 1 || r.Baton == nil {
+		t.Fatalf("open transactions = %d, want 1", f.server.OpenTransactions())
+	}
+	f.send(t, host, idle.Baton, auth, closeReq())
+	f.send(t, host, r.Baton, auth, exec("COMMIT"), closeReq())
+	if f.server.OpenTransactions() != 0 {
+		t.Fatalf("open transactions after COMMIT = %d", f.server.OpenTransactions())
+	}
+	if len(f.server.Collectors()) != 2 {
+		t.Fatal("want streams and tx gauges")
+	}
+}
+
+func TestNoMetricsOnPublicPort(t *testing.T) {
+	f := newAuthFixture(t, DefaultConfig(), "admin")
+	for _, host := range []string{"", "demo.localhost"} {
+		req, _ := http.NewRequest(http.MethodGet, f.url+"/metrics", nil)
+		if host != "" {
+			req.Host = host
+		}
+		req.Header.Set("Authorization", "Bearer admin")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := make([]byte, 4096)
+		n, _ := resp.Body.Read(body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK || strings.Contains(string(body[:n]), "naon_") {
+			t.Fatalf("host %q: /metrics served on the public port (%d)", host, resp.StatusCode)
 		}
 	}
 }

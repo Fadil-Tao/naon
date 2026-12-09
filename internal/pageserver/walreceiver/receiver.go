@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"github.com/Fadil-Tao/naon/internal/ids"
 	"github.com/Fadil-Tao/naon/internal/lsn"
 	"github.com/Fadil-Tao/naon/internal/pageserver/layer/inmemory"
@@ -169,8 +172,13 @@ func (r *Receiver) ingest(dec waldecode.Decoder, data []byte) error {
 	if err := r.tl.PutBatch(puts, end); err != nil {
 		return fmt.Errorf("%w: %w", ErrIngest, err)
 	}
+	walIngested.WithLabelValues(r.tenant.String(), r.timeline.String()).Add(float64(len(data)))
 	return nil
 }
+
+var walIngested = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "naon_ps_wal_ingested_bytes_total", Help: "WAL bytes ingested from the safekeepers.",
+}, []string{"tenant", "timeline"})
 
 func (r *Receiver) feedback() protocol.Feedback {
 	return protocol.Feedback{
