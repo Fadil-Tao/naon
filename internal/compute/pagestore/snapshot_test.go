@@ -67,6 +67,61 @@ func TestReadersDontWaitForWriter(t *testing.T) {
 	}
 }
 
+// heldWAL holds each write, once hold is set, until release is closed:
+// a commit stuck waiting on the safekeepers.
+type heldWAL struct {
+	*fakeWAL
+	hold    atomic.Bool
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (w *heldWAL) Write(data []byte) (lsn.Lsn, error) {
+	if w.hold.Load() {
+		w.held <- struct{}{}
+		<-w.release
+	}
+	return w.fakeWAL.Write(data)
+}
+
+func TestReadsDontWaitForCommit(t *testing.T) {
+	wal := &heldWAL{fakeWAL: newFakeWAL(0x100), held: make(chan struct{}), release: make(chan struct{})}
+	db := openDB(t, t.Name(), wal, newFake(), 0x100)
+	exec(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	w, r := conn(t, db), conn(t, db)
+	ctx := context.Background()
+
+	wal.hold.Store(true)
+	committed := make(chan error, 1)
+	go func() {
+		_, err := w.ExecContext(ctx, "INSERT INTO t VALUES (2)")
+		committed <- err
+	}()
+	<-wal.held
+
+	read := make(chan int, 1)
+	go func() {
+		var n int
+		r.QueryRowContext(ctx, "SELECT count(*) FROM t").Scan(&n)
+		read <- n
+	}()
+	select {
+	case n := <-read:
+		if n != 1 {
+			t.Errorf("read during the commit sees %d rows, want 1", n)
+		}
+	case <-time.After(time.Second):
+		t.Error("read waited for the commit in flight")
+	}
+	close(wal.release)
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, r); n != 2 {
+		t.Fatalf("after the commit reader sees %d rows, want 2", n)
+	}
+}
+
 func TestSnapshotHoldsForReadTransaction(t *testing.T) {
 	db := openDB(t, t.Name(), newFakeWAL(0x100), newFake(), 0x100)
 	exec(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")

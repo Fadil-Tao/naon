@@ -278,7 +278,12 @@ func (s *storage) sync() error {
 	}
 	if len(tx.Images)+len(tx.Patches) > 0 {
 		start := time.Now()
+		// The WAL write waits on the safekeepers. Readers see only committed
+		// versions, and only the writer, whose connection is in this call,
+		// touches dirty pages, txnID and the WAL, so s.mu is released for it.
+		s.mu.Unlock()
 		end, err := s.writeTxn(tx)
+		s.mu.Lock()
 		if err != nil {
 			s.broken = fmt.Errorf("%w: %w", ErrBroken, err)
 			return s.broken
